@@ -1,0 +1,112 @@
+# 枢机 · Agora Council
+
+> **主流多模型协同思辨、匿名交叉质询、多轮红蓝博弈与最优决策系统**  
+> *Multi-LLM Collaborative Deliberation, Blind Peer Review, Adversarial Rebuttal & Optimal Decision Engine*
+
+---
+
+## 为什么需要「枢机 (Agora Council)」？
+
+在面对**技术架构选型、商业战略取舍、投资资源分配、产品关键路径**等高权重决策时，直接询问单一 AI 往往存在三大结构性缺陷：
+
+1. **单模型认知盲区与锚定偏见**：单一模型受限于自身训练语料分布与首轮生成路径依赖，容易遗漏尾部风险。
+2. **顺从偏见（Sycophancy / 讨好型人格）**：单模型倾向于顺着提问者的预设倾向寻找论据，缺乏真正的逆向质疑。
+3. **品牌偏见与伪共识（Groupthink）**：在普通多模型群聊中，模型看到彼此的名字或草率互评时，容易产生自我偏好或过早附和。
+
+**枢机（Agora Council）** 融合了学术界 Multi-Agent Debate（ICML）、Mixture-of-Agents（Together AI）以及开源社区 `karpathy/llm-council`、`raiyanyahya/ensemble`、`the-ai-counsel` 的核心机制并进行了针对高价值决策的系统性重构，构建了**五阶段结构化博弈协议**：
+
+```
+问题与约束输入
+   │
+   ▼
+[阶段 1 · 独立盲评立论]  ── 多主流 AI 搭载异构认知透镜（第一性原理 / 魔鬼代言人 / 务实执行 / 量化精算 / 终局战略）并行独立立论，彻底消除锚定效应
+   │
+   ▼
+[阶段 2 · 匿名交叉质询]  ── 随机映射为方案 Alpha / Beta / Gamma / Delta 屏蔽厂商身份，进行四维量化打分（逻辑/可行性/风控/洞察）与致命盲点狙击
+   │
+   ▼
+[阶段 3 · 多轮交锋演进]  ── 各模型直面针对自身的尖锐质询，执行「坚守反驳 (DEFEND) / 吸收融合 (INTEGRATE) / 转向修正 (PIVOT)」，打破群体迷思
+   │
+   ▼
+[阶段 4 · 博达共识表决]  ── 基于演进后方案进行匿名 Borda Count 排序投票，实时解算 Kendall's W 协同系数与多维加权共识指数
+   │
+   ▼
+[阶段 5 · 首席枢机裁决]  ── 综合全链路论据、交锋得失与少数派保留条件，输出《共同最优决策白皮书》（最优解 + 权衡矩阵 + 风险预案 + 反转触发线 + 行动路线图）
+```
+
+---
+
+## 核心特性
+
+- **三大思辨协议按需切换**：
+  - **深度思辨博弈 (`deep_debate`)**：完整 5 阶段 + 可配置 $1\text{–}3$ 轮交锋反驳，适合重大复杂决策。
+  - **快速合议 (`fast_council`)**：3 阶段极速盲评与裁决，兼顾多模型视角与低延迟。
+  - **红蓝军极限施压 (`red_blue`)**：自动编排「蓝军主推 vs 红军狙击 vs 务实审计 vs 尾部风险」四方对抗，专为 Go / No-Go 拍板设计。
+- **全主流大模型原生兼容（国际 + 国内 + 本地 + 沙盒演示）**：
+  - **国际官方直连**：OpenAI (`gpt-4o`, `gpt-4.1`, `o3-mini`)、Anthropic (`claude-sonnet-4`, `claude-3-7-sonnet`)、Google Gemini (`gemini-2.5-pro`, `gemini-2.5-flash`)、xAI (`grok-3`)
+  - **国内旗舰直连**：DeepSeek (`deepseek-reasoner` R1 / `deepseek-chat` V3)、通义千问 (`qwen-max`, `qwq-32b`)、Kimi (`kimi-k2`)、智谱 (`glm-4-plus`)
+  - **单钥聚合网关**：OpenRouter（1 个 Key 调动全球异构模型）、SiliconFlow 硅基流动（1 个 Key 调动国内异构开源旗舰）
+  - **本地与私有网关**：Ollama 本地零成本推理、任意 OpenAI 兼容网关（OneAPI / NewAPI / vLLM / LiteLLM）
+  - **零门槛高仿真推演沙盒**：未配置 API Key 时自动启用内置多视角推演引擎，开箱即用体验完整 5 阶段思辨流与数学计分体系；填入任意 API Key 后无缝切换真实并发流式调用。
+- **数学级共识度量**：内置 **Borda Count（博达计数法）**、四维准则加权分与 **Kendall's $W$ 协同一致度系数**，精确量化模型间是「高度收敛」还是「存在结构性分歧」。
+- **人工追问与约束注入**：在得出最优解后，可随时追加新约束（如「预算砍半」「周期压缩至 6 周」）发起增量再博弈。
+- **全链路本地持久化与一键导出**：基于本地 SQLite (`data/agora.db`) 留存全部历史会话、轮次演进与投票矩阵，支持一键导出 Markdown 决策白皮书或 JSON 审计包，同时提供终端 `agora` CLI 工具。
+
+---
+
+## 快速启动
+
+### 方式一：一键脚本启动（推荐）
+
+```bash
+./start.sh
+```
+
+服务默认监听 `http://0.0.0.0:8000`（可通过环境变量 `AGORA_PORT` 修改）。
+
+### 方式二：手动运行
+
+```bash
+uv sync --extra dev
+uv run uvicorn agora.main:app --host 0.0.0.0 --port 8000
+```
+
+### 方式三：命令行 CLI 直接发起多模型决策
+
+```bash
+# 使用当前配置或沙盒模式直接在终端运行一场多模型辩论并输出最优解
+uv run agora debate "初创团队做 ToB AI SaaS，应该优先做私有化部署大客户还是公有云 PLG 订阅？" --mode deep_debate --rounds 2
+
+# 导出某次历史决策为 Markdown 报告
+uv run agora list
+uv run agora export <session_id> --output decision_report.md
+```
+
+### 运行自动化测试套件
+
+```bash
+uv run pytest -v
+```
+
+---
+
+## 目录结构
+
+```text
+agora-council/
+├── agora/
+│   ├── main.py            # FastAPI 服务与实时 SSE 流式推送接口
+│   ├── engine.py          # 五阶段思辨与多轮博弈状态机引擎
+│   ├── providers.py       # 12 类主流大模型异步网关与高仿真回退器
+│   ├── scoring.py         # 匿名映射、容错解析器、Borda 计数与 Kendall's W 算法
+│   ├── presets.py         # 供应商目录、8 大认知透镜与预设席位阵容
+│   ├── demo_simulator.py  # 零密钥开箱即用多视角推演沙盒引擎
+│   ├── storage.py         # SQLite 会话持久化、密钥脱敏存储与报告导出
+│   ├── models.py          # Pydantic 强类型数据契约
+│   └── cli.py             # 终端交互与批处理命令行工具
+├── static/
+│   ├── index.html         # 语义化前端工作台
+│   ├── css/index.css      # 原生 CSS 设计系统（暖白社论风 + 深邃暗色双主题）
+│   └── js/                # 模块化 ES6 前端状态流、Markdown 渲染与共识图表
+└── tests/                 # 单元测试与端到端 API 测试套件
+```

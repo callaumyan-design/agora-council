@@ -1,0 +1,20 @@
+# Local runtime data & credentials (never commit secrets)
+data/
+*.db
+*.db-journal
+.env
+
+# Python build & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/

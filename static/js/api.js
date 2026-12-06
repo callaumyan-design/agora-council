@@ -1,0 +1,99 @@
+/**
+ * REST & Server-Sent Events (SSE) API client for Agora Council.
+ */
+
+export async function fetchCatalog() {
+  const res = await fetch("/api/catalog");
+  if (!res.ok) throw new Error("无法加载模型目录");
+  return res.json();
+}
+
+export async function fetchSettings() {
+  const res = await fetch("/api/settings");
+  if (!res.ok) throw new Error("无法加载系统设置");
+  return res.json();
+}
+
+export async function saveSettings(payload) {
+  const res = await fetch("/api/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("保存配置失败");
+  return res.json();
+}
+
+export async function testProvider(payload) {
+  const res = await fetch("/api/providers/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function fetchSessions() {
+  const res = await fetch("/api/sessions");
+  if (!res.ok) throw new Error("无法读取历史档案");
+  return res.json();
+}
+
+export async function fetchSessionById(sessionId) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  if (!res.ok) throw new Error("未找到对应决策档案");
+  return res.json();
+}
+
+export async function removeSession(sessionId) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+  return res.ok;
+}
+
+/**
+ * Stream POST SSE events from `/api/deliberate/stream` or `/api/sessions/:id/followup/stream`.
+ */
+export async function streamSSEPost(url, body, onEvent, abortSignal) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: abortSignal,
+  });
+
+  if (!res.ok || !res.body) {
+    const errText = await res.text();
+    throw new Error(`请求失败 (${res.status}): ${errText}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const rawChunk = buffer.slice(0, boundary).trim();
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf("\n\n");
+
+      for (const line of rawChunk.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") continue;
+        try {
+          const evt = JSON.parse(dataStr);
+          onEvent(evt);
+        } catch {
+          // Ignore malformed partial JSON frame
+        }
+      }
+    }
+  }
+}

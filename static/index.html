@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>枢机 · Agora Council — 多模型协同思辨与最优决策系统</title>
+  <meta
+    name="description"
+    content="汇聚主流大模型开展独立盲评立论、匿名交叉质询、多轮红蓝交锋与博达计数表决，为关键战略、架构与判断问题锻造共同最优解。"
+  />
+  <link
+    rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231c6455'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='17' font-weight='700' fill='%23faf8f5'%3E%E6%9E%A2%3C/text%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="/static/css/index.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Decision Archive Rail -->
+    <aside id="archive-rail" class="archive-rail" aria-label="历史决策档案栏">
+      <div class="brand-block">
+        <div class="brand-identity">
+          <div class="brand-seal" aria-hidden="true">枢</div>
+          <div>
+            <div class="brand-title">枢机 · Agora</div>
+            <div class="brand-sub">多模型协同思辨院</div>
+          </div>
+        </div>
+      </div>
+
+      <button id="btn-new-session" type="button" class="btn-new-deliberation">
+        <span>＋</span>
+        <span>发起新决策议题</span>
+      </button>
+
+      <div class="rail-section-label">决策档案记录</div>
+      <nav id="session-list" class="session-list" aria-label="历史会话列表"></nav>
+
+      <div class="rail-footer">
+        <button id="btn-open-settings" type="button" class="rail-action-btn">
+          <span>模型与密钥</span>
+        </button>
+        <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
+          <span id="theme-toggle-label">暗色</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Deliberation Studio -->
+    <div class="workspace-main">
+      <header class="workspace-topbar">
+        <div class="topbar-left">
+          <button id="btn-mobile-rail" type="button" class="mobile-rail-toggle" aria-label="展开历史侧栏">
+            档案
+          </button>
+          <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击配置模型 API 密钥或切换沙盒">
+            <span id="engine-status-dot" class="status-dot"></span>
+            <span id="engine-status-text">正在检测模型网关…</span>
+          </button>
+        </div>
+
+        <div id="topbar-export-actions" class="topbar-actions" hidden>
+          <a id="link-export-md" class="btn-secondary" href="#" download>导出决策白皮书 (.md)</a>
+          <a id="link-export-json" class="btn-secondary" href="#" download>导出审计包 (.json)</a>
+        </div>
+      </header>
+
+      <main class="chamber-container">
+        <!-- VIEW A: Compose & Convene -->
+        <section id="compose-view" aria-labelledby="main-heading">
+          <div class="editorial-header">
+            <h1 id="main-heading">让主流 AI 思想碰撞，锻造重大决策的共同最优解</h1>
+            <p class="editorial-lead">
+              摒弃单模型盲区与顺从偏见：通过「隔离盲评立论 → 匿名四维质询 → 多轮交锋修正 → Borda 共识计票 → 首席枢机裁决」五阶协议，让异构大模型围绕你的关键判断展开真正博弈。
+            </p>
+          </div>
+
+          <form id="deliberation-form" class="composer-sheet">
+            <textarea
+              id="input-question"
+              class="question-textarea"
+              placeholder="输入你需要权衡的重大决策、战略取舍或复杂判断问题……&#10;例如：初创团队做企业级 AI SaaS，应优先切入高客单价私有化部署大客户，还是坚持公有云标准化 PLG 订阅？"
+              required
+            ></textarea>
+
+            <div class="context-drawer">
+              <textarea
+                id="input-context"
+                class="context-textarea"
+                placeholder="可选补充：已知边界条件、预算规模、时间窗口、团队配置或风险承受底线（如：团队共 9 人，账面现金流可支撑 14 个月）"
+              ></textarea>
+            </div>
+
+            <div class="composer-controls-row">
+              <div class="protocol-pills" role="radiogroup" aria-label="思辨协议模式">
+                <button
+                  type="button"
+                  id="mode-deep-debate"
+                  class="protocol-pill active"
+                  data-mode="deep_debate"
+                >
+                  深度思辨博弈（5 阶段多轮交锋）
+                </button>
+                <button
+                  type="button"
+                  id="mode-fast-council"
+                  class="protocol-pill"
+                  data-mode="fast_council"
+                >
+                  快速合议（3 阶段盲评综合）
+                </button>
+                <button
+                  type="button"
+                  id="mode-red-blue"
+                  class="protocol-pill"
+                  data-mode="red_blue"
+                >
+                  红蓝军极限施压（对抗审计）
+                </button>
+              </div>
+
+              <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <label id="rounds-wrapper" class="rounds-control" for="select-rounds">
+                  <span>交锋轮数</span>
+                  <select id="select-rounds" class="rounds-select">
+                    <option value="1">1 轮反驳</option>
+                    <option value="2" selected>2 轮深辩（推荐）</option>
+                    <option value="3">3 轮极限收敛</option>
+                  </select>
+                </label>
+
+                <button id="btn-start-deliberation" type="submit" class="btn-primary">
+                  <span>召集枢机议事 · 推演最优解</span>
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <!-- Active Council Lineup Strip -->
+          <div class="roster-panel">
+            <div class="roster-header">
+              <div class="roster-title">
+                <span>当前出战议事席位</span>
+                <button
+                  id="btn-customize-seats"
+                  type="button"
+                  class="btn-secondary"
+                  style="padding: 3px 9px; font-size: 12px;"
+                >
+                  定制席位与角色
+                </button>
+              </div>
+              <div id="lineup-templates-bar" class="roster-template-bar"></div>
+            </div>
+            <div id="active-seats-strip" class="seats-strip"></div>
+          </div>
+
+          <!-- One-Click High-Stakes Scenarios -->
+          <div class="scenarios-section">
+            <div class="section-caption">典型高权重决策命题 · 一键填入体验</div>
+            <div id="scenarios-grid" class="scenarios-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW B: Live Deliberation & Decision Dossier -->
+        <section id="deliberation-view" hidden aria-live="polite">
+          <div class="question-banner">
+            <div id="active-session-meta" class="question-banner-meta"></div>
+            <h2 id="active-question-title"></h2>
+            <div id="active-question-context" class="question-banner-context" hidden></div>
+          </div>
+
+          <!-- 5-Phase Live Stepper -->
+          <div id="phase-stepper" class="phase-stepper"></div>
+
+          <!-- Executive Optimal Decision Dossier (Top Priority Output) -->
+          <article id="dossier-container" class="dossier-card" hidden>
+            <div class="dossier-header">
+              <div>
+                <div class="dossier-kicker">Optimal Decision Dossier · 枢机终审裁决书</div>
+                <h3 id="dossier-arbiter-title" class="dossier-title">共同最优决策白皮书</h3>
+              </div>
+              <div id="dossier-kpis" class="consensus-kpis" hidden>
+                <div class="kpi-item">
+                  <span class="kpi-label">共识指数</span>
+                  <span id="kpi-consensus-val" class="kpi-value">--%</span>
+                </div>
+                <div class="kpi-item">
+                  <span class="kpi-label">Kendall's W</span>
+                  <span id="kpi-kendall-val" class="kpi-value">--</span>
+                </div>
+              </div>
+            </div>
+            <div id="dossier-markdown" class="md-prose"></div>
+          </article>
+
+          <!-- Telemetry: Borda Scoreboard + Convergence Trajectory -->
+          <div id="telemetry-section" class="telemetry-grid" hidden>
+            <div class="telemetry-panel">
+              <h3>
+                <span>匿名博达计票与四维量化榜</span>
+                <span id="scoreboard-stage-badge" class="alias-pill">初筛</span>
+              </h3>
+              <div id="borda-leaderboard"></div>
+            </div>
+            <div class="telemetry-panel">
+              <h3>
+                <span>多轮思辨共识收敛轨迹</span>
+                <span id="consensus-status-badge" class="alias-pill">计算中</span>
+              </h3>
+              <div id="convergence-chart-box"></div>
+            </div>
+          </div>
+
+          <!-- Human-in-the-Loop Constraint Follow-up -->
+          <form id="followup-form" class="followup-box" hidden>
+            <input
+              id="input-followup"
+              type="text"
+              class="followup-input"
+              placeholder="条件变化？注入新约束发起增量博弈（例如：假设预算削减 50% 且必须在 6 周内完成交付，最优解如何调整？）"
+              required
+            />
+            <button id="btn-submit-followup" type="submit" class="btn-primary" style="padding: 8px 16px; font-size: 13px;">
+              追加约束重审
+            </button>
+          </form>
+
+          <!-- Full Audit Trail Inspector Tabs -->
+          <div class="inspector-tabs" role="tablist" aria-label="全链路思辨审计面板">
+            <button type="button" id="tab-propose" class="inspector-tab active" data-tab="propose">
+              1. 独立立论 (<span id="count-propose">0</span>)
+            </button>
+            <button type="button" id="tab-critique" class="inspector-tab" data-tab="critique">
+              2. 匿名交叉质询 (<span id="count-critique">0</span>)
+            </button>
+            <button type="button" id="tab-rebuttal" class="inspector-tab" data-tab="rebuttal">
+              3. 多轮思想交锋 (<span id="count-rebuttal">0</span>)
+            </button>
+            <button type="button" id="tab-vote" class="inspector-tab" data-tab="vote">
+              4. 终局博达选票 (<span id="count-vote">0</span>)
+            </button>
+          </div>
+
+          <div id="panel-propose" class="proposals-grid"></div>
+          <div id="panel-critique" class="proposals-grid" hidden></div>
+          <div id="panel-rebuttal" class="stack-col" hidden></div>
+          <div id="panel-vote" class="proposals-grid" hidden></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Settings & Seat Customization Modal -->
+  <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="settings-modal-title">模型网关密钥与议事席位配置</h2>
+        <button id="btn-close-settings" type="button" class="btn-secondary">关闭</button>
+      </div>
+
+      <div class="inspector-tabs" style="padding: 0 24px; margin-bottom: 0;">
+        <button type="button" id="modal-tab-keys" class="inspector-tab active" data-mtab="keys">
+          主流大模型 API 接入
+        </button>
+        <button type="button" id="modal-tab-seats" class="inspector-tab" data-mtab="seats">
+          议事席位与认知透镜编排
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Modal Pane 1: Provider Keys -->
+        <div id="modal-pane-keys" class="stack-col">
+          <div class="callout-strip">
+            <strong>智能单钥兼容说明：</strong>你既可以分别填入多家官方密钥，也可以<strong>仅填入 1 个聚合密钥</strong>（如 OpenRouter 或硅基流动 SiliconFlow，甚至任意单一厂商 Key），系统会自动将全部席位智能路由至可用网关并保持异构认知对抗。未填任何密钥时默认启用<strong>内置高仿真推演沙盒</strong>。
+          </div>
+
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer;">
+            <input id="chk-force-demo" type="checkbox" />
+            <span>强制使用内置高仿真推演沙盒（即使已配置 API Key 也离线零成本演示）</span>
+          </label>
+
+          <div id="providers-config-list" class="stack-col" style="gap: 8px;"></div>
+
+          <div class="callout-strip stack-col" style="gap: 8px;">
+            <strong>本地 Ollama 与自定义 OpenAI 兼容网关</strong>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+              <div>
+                <label style="font-size: 12px; color: var(--ink-muted);">自定义网关 Base URL (OneAPI / vLLM)</label>
+                <input id="input-custom-url" type="text" class="provider-input" placeholder="https://your-gateway.com/v1" />
+              </div>
+              <div>
+                <label style="font-size: 12px; color: var(--ink-muted);">Ollama 地址（勾选下方启用本地模型）</label>
+                <div style="display: flex; gap: 6px; align-items: center;">
+                  <input id="chk-ollama-enabled" type="checkbox" title="启用本地 Ollama" />
+                  <input id="input-ollama-url" type="text" class="provider-input" value="http://localhost:11434/v1" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Modal Pane 2: Seats Editor -->
+        <div id="modal-pane-seats" class="stack-col" hidden>
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <span style="font-size: 13px; color: var(--ink-secondary);">支持配置 2 至 6 个并发思辨席位，并为每个模型赋予不同认知透镜以打破同质化：</span>
+            <button id="btn-add-seat" type="button" class="btn-secondary">＋ 新增席位</button>
+          </div>
+          <div id="seat-editor-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <span id="settings-save-feedback" style="font-size: 12.5px; color: var(--ink-secondary);">密钥仅加密/脱敏保存在本地 SQLite，绝不外传。</span>
+        <button id="btn-save-settings" type="button" class="btn-primary" style="padding: 8px 18px;">
+          保存配置
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
