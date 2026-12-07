@@ -87,12 +87,17 @@ async function init() {
   renderSampleScenarios();
 
   try {
-    const [catalog, settings, sessData, subStatus] = await Promise.all([
+    const [catalog, settings, sessData, subStatus, healthRes] = await Promise.all([
       fetchCatalog(),
       fetchSettings(),
       fetchSessions(),
       fetchSubscriptionStatus(),
+      fetch("/api/health").then((r) => r.json()).catch(() => ({})),
     ]);
+    if (healthRes?.standalone_exe) {
+      if (el("link-download-win-exe")) el("link-download-win-exe").hidden = true;
+      if (el("link-download-local-zip")) el("link-download-local-zip").hidden = true;
+    }
     state.catalog = catalog;
     state.settings = settings;
     state.subStatus = subStatus;

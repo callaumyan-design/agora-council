@@ -1,0 +1,840 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+var ansiEscapeRe = regexp.MustCompile(`\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])`)
+
+func stripANSI(s string) string {
+	return ansiEscapeRe.ReplaceAllString(s, "")
+}
+
+type SubscriptionSpec struct {
+	ID         string
+	Title      string
+	Candidates []string
+	StripEnv   []string
+	InstallCmd string
+	LoginHint  string
+}
+
+var SubscriptionSpecs = map[string]SubscriptionSpec{
+	"chatgpt_sub": {
+		ID:         "chatgpt_sub",
+		Title:      "ChatGPT Plus / Pro 订阅 (OpenAI Codex CLI)",
+		Candidates: []string{"codex.exe", "codex.cmd", "codex"},
+		StripEnv:   []string{"OPENAI_API_KEY", "CODEX_API_KEY"},
+		InstallCmd: "npm install -g @openai/codex && codex login",
+		LoginHint:  "在本地命令提示符或 PowerShell 运行 `codex login`，浏览器选择『Sign in with ChatGPT』即可绑定订阅。",
+	},
+	"claude_sub": {
+		ID:         "claude_sub",
+		Title:      "Claude Pro / Max 订阅 (Claude Code CLI)",
+		Candidates: []string{"claude.exe", "claude.cmd", "claude"},
+		StripEnv:   []string{"ANTHROPIC_API_KEY"},
+		InstallCmd: "npm install -g @anthropic-ai/claude-code && claude",
+		LoginHint:  "在本地终端运行 `claude` 并按提示登录你的 Claude Pro / Max 订阅账号。",
+	},
+	"antigravity_sub": {
+		ID:         "antigravity_sub",
+		Title:      "Google Antigravity / AI Pro 订阅 (agy / gemini CLI)",
+		Candidates: []string{"agy.exe", "agy.cmd", "agy", "gemini.exe", "gemini.cmd", "gemini"},
+		StripEnv:   []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+		InstallCmd: "agy auth login   # 或: npm install -g @google/gemini-cli && gemini",
+		LoginHint:  "支持官方 Antigravity CLI (`agy -p`) 或 Gemini CLI (`gemini -p`)，直接复用 Google 订阅。",
+	},
+}
+
+func extraSearchDirs() []string {
+	home, _ := os.UserHomeDir()
+	var dirs []string
+	if home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".npm-global", "bin"),
+			filepath.Join(home, ".antigravity", "bin"),
+			filepath.Join(home, ".claude", "local"),
+			filepath.Join(home, "scoop", "shims"),
+		)
+	}
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "npm"))
+		}
+		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+			dirs = append(dirs,
+				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
+				filepath.Join(localApp, "Programs", "claude-code"),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links"),
+			)
+		}
+	} else {
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	}
+	return dirs
+}
+
+func FindSubscriptionBinary(subID, customPath string) string {
+	spec, ok := SubscriptionSpecs[subID]
+	if !ok {
+		return ""
+	}
+	if strings.TrimSpace(customPath) != "" {
+		p := strings.Trim(strings.TrimSpace(customPath), `"`)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+		if lp, err := exec.LookPath(p); err == nil && !strings.HasPrefix(lp, "/opt/antigravity/") {
+			return lp
+		}
+	}
+
+	for _, cand := range spec.Candidates {
+		if runtime.GOOS != "windows" && (strings.HasSuffix(cand, ".exe") || strings.HasSuffix(cand, ".cmd")) {
+			continue
+		}
+		if lp, err := exec.LookPath(cand); err == nil && !strings.HasPrefix(lp, "/opt/antigravity/") {
+			return lp
+		}
+		for _, dir := range extraSearchDirs() {
+			full := filepath.Join(dir, cand)
+			if st, err := os.Stat(full); err == nil && !st.IsDir() {
+				return full
+			}
+		}
+	}
+	return ""
+}
+
+func DetectLocalSubscriptions(cliPaths map[string]string) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	for _, subID := range []string{"chatgpt_sub", "claude_sub", "antigravity_sub"} {
+		spec := SubscriptionSpecs[subID]
+		bin := FindSubscriptionBinary(subID, cliPaths[subID])
+		ver := ""
+		if bin != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			b, _ := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+			cancel()
+			lines := strings.Split(strings.TrimSpace(stripANSI(string(b))), "\n")
+			if len(lines) > 0 && lines[0] != "" {
+				ver = lines[0]
+				if len(ver) > 72 {
+					ver = ver[:72]
+				}
+			} else {
+				ver = "已安装"
+			}
+		}
+		binName := ""
+		if bin != "" {
+			binName = filepath.Base(bin)
+		}
+		out[subID] = map[string]any{
+			"id":          subID,
+			"title":       spec.Title,
+			"installed":   bin != "",
+			"binary_path": bin,
+			"binary_name": binName,
+			"version":     ver,
+			"install_cmd": spec.InstallCmd,
+			"login_hint":  spec.LoginHint,
+		}
+	}
+	return out
+}
+
+func filteredSubscriptionEnv(subID string) []string {
+	stripSet := map[string]bool{}
+	for _, k := range SubscriptionSpecs[subID].StripEnv {
+		stripSet[strings.ToUpper(k)] = true
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		parts := strings.SplitN(kv, "=", 2)
+		if len(parts) == 2 && stripSet[strings.ToUpper(parts[0])] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "NO_COLOR=1", "TERM=dumb")
+	return env
+}
+
+func RunSubscriptionCLI(
+	ctx context.Context,
+	subID, model, systemPrompt, userPrompt, customPath string,
+	onChunk func(string),
+) (content string, latencyMs int, errStr string) {
+	t0 := time.Now()
+	spec, ok := SubscriptionSpecs[subID]
+	if !ok {
+		return "", 0, "未知本机订阅类型: " + subID
+	}
+	bin := FindSubscriptionBinary(subID, customPath)
+	if bin == "" {
+		return "", 0, fmt.Sprintf("本机未检测到 %s。请先在终端运行 `%s` 登录订阅。", spec.Title, spec.InstallCmd)
+	}
+
+	guard := "【纯文本决策思辨模式】本次任务仅进行逻辑分析、辩论评审或结构化裁决输出。请勿调用任何修改文件或执行命令的工具，直接输出你的文字或 JSON 回答。\n\n"
+	fullPrompt := guard + userPrompt
+	if strings.TrimSpace(systemPrompt) != "" {
+		fullPrompt = guard + "【角色与系统指令】\n" + systemPrompt + "\n\n" + userPrompt
+	}
+
+	cleanModel := strings.TrimSpace(model)
+	if cleanModel == "default" || cleanModel == "auto" || cleanModel == "subscription" {
+		cleanModel = ""
+	}
+
+	tmpDir, err := os.MkdirTemp("", "agora_sub_ro_*")
+	if err != nil {
+		tmpDir = os.TempDir()
+	} else {
+		defer os.RemoveAll(tmpDir)
+	}
+
+	var args []string
+	switch subID {
+	case "chatgpt_sub":
+		args = []string{"exec", "--skip-git-repo-check", "--sandbox", "read-only"}
+		if cleanModel != "" {
+			args = append(args, "--model", cleanModel)
+		}
+		args = append(args, "-")
+	case "claude_sub":
+		args = []string{"-p", "--output-format", "text"}
+		if cleanModel != "" {
+			args = append(args, "--model", cleanModel)
+		}
+	default:
+		baseLower := strings.ToLower(filepath.Base(bin))
+		args = []string{"-p", "请阅读标准输入中的完整决策议题与格式要求并直接作答："}
+		if strings.HasPrefix(baseLower, "agy") {
+			args = append(args, "--output-format", "text")
+		}
+		if cleanModel != "" {
+			args = append(args, "--model", cleanModel)
+		}
+	}
+
+	out, runErr := execStreamingSubprocess(ctx, bin, args, fullPrompt, tmpDir, filteredSubscriptionEnv(subID), onChunk)
+	if runErr != nil && subID == "chatgpt_sub" && out == "" {
+		// Retry minimal codex exec - for older Codex CLI builds
+		fbArgs := []string{"exec"}
+		if cleanModel != "" {
+			fbArgs = append(fbArgs, "--model", cleanModel)
+		}
+		fbArgs = append(fbArgs, "-")
+		out, runErr = execStreamingSubprocess(ctx, bin, fbArgs, fullPrompt, tmpDir, filteredSubscriptionEnv(subID), onChunk)
+	}
+
+	elapsed := int(time.Since(t0).Milliseconds())
+	if runErr != nil && strings.TrimSpace(out) == "" {
+		return "", elapsed, runErr.Error()
+	}
+	return strings.TrimSpace(out), elapsed, ""
+}
+
+func execStreamingSubprocess(
+	ctx context.Context,
+	bin string,
+	args []string,
+	stdinText string,
+	cwd string,
+	env []string,
+	onChunk func(string),
+) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	// On Windows, .cmd / .bat scripts (like npm's codex.cmd / claude.cmd) execute reliably via cmd.exe /c
+	if runtime.GOOS == "windows" && (strings.HasSuffix(strings.ToLower(bin), ".cmd") || strings.HasSuffix(strings.ToLower(bin), ".bat")) {
+		cmdArgs := append([]string{"/d", "/s", "/c", bin}, args...)
+		cmd = exec.CommandContext(cctx, "cmd.exe", cmdArgs...)
+	} else {
+		cmd = exec.CommandContext(cctx, bin, args...)
+	}
+	cmd.Dir = cwd
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(stdinText)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	var outBuf strings.Builder
+	scanner := bufio.NewScanner(stdoutPipe)
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := stripANSI(scanner.Text()) + "\n"
+		outBuf.WriteString(line)
+		if onChunk != nil {
+			onChunk(line)
+		}
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil && strings.TrimSpace(outBuf.String()) == "" {
+		errMsg := strings.TrimSpace(stripANSI(stderrBuf.String()))
+		if len(errMsg) > 280 {
+			errMsg = errMsg[:280]
+		}
+		return "", fmt.Errorf("%s: %s", waitErr.Error(), errMsg)
+	}
+	return outBuf.String(), nil
+}
+
+// ============================================================================
+// BridgeHub & ManualRelayBroker
+// ============================================================================
+
+type bridgeTask struct {
+	TaskID       string
+	SubID        string
+	Model        string
+	SystemPrompt string
+	UserPrompt   string
+	OnChunk      func(string)
+	DoneCh       chan [2]string
+}
+
+type BridgeHub struct {
+	mu       sync.Mutex
+	token    string
+	workers  map[string]map[string]any
+	taskCh   chan *bridgeTask
+	inflight map[string]*bridgeTask
+}
+
+func NewBridgeHub(token string) *BridgeHub {
+	return &BridgeHub{
+		token:    token,
+		workers:  map[string]map[string]any{},
+		taskCh:   make(chan *bridgeTask, 32),
+		inflight: map[string]*bridgeTask{},
+	}
+}
+
+func (b *BridgeHub) Token() string { return b.token }
+
+func (b *BridgeHub) VerifyToken(candidate string) bool {
+	c := strings.TrimSpace(candidate)
+	return len(c) > 0 && subtle.ConstantTimeCompare([]byte(c), []byte(b.token)) == 1
+}
+
+func (b *BridgeHub) RegisterHeartbeat(workerID, hostname string, caps map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.workers[workerID] = map[string]any{
+		"worker_id":    workerID,
+		"hostname":     hostname,
+		"capabilities": caps,
+		"last_seen":    float64(time.Now().Unix()),
+	}
+}
+
+func (b *BridgeHub) ActiveWorkers() []map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := float64(time.Now().Unix())
+	var alive []map[string]any
+	for _, w := range b.workers {
+		ls, _ := w["last_seen"].(float64)
+		if now-ls <= 35.0 {
+			alive = append(alive, w)
+		}
+	}
+	return alive
+}
+
+func (b *BridgeHub) HasCapability(subID string) bool {
+	for _, w := range b.ActiveWorkers() {
+		caps, _ := w["capabilities"].(map[string]any)
+		if info, ok := caps[subID].(map[string]any); ok {
+			if inst, _ := info["installed"].(bool); inst {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *BridgeHub) Dispatch(ctx context.Context, subID, model, sysPrompt, usrPrompt string, onChunk func(string)) (string, int, string) {
+	t0 := time.Now()
+	tid := "bt_" + randomHex(5)
+	task := &bridgeTask{
+		TaskID: tid, SubID: subID, Model: model, SystemPrompt: sysPrompt, UserPrompt: usrPrompt,
+		OnChunk: onChunk, DoneCh: make(chan [2]string, 1),
+	}
+	b.mu.Lock()
+	b.inflight[tid] = task
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.inflight, tid)
+		b.mu.Unlock()
+	}()
+
+	b.taskCh <- task
+	select {
+	case res := <-task.DoneCh:
+		return res[0], int(time.Since(t0).Milliseconds()), res[1]
+	case <-time.After(155 * time.Second):
+		return "", int(time.Since(t0).Milliseconds()), "远程桥接响应超时"
+	case <-ctx.Done():
+		return "", int(time.Since(t0).Milliseconds()), ctx.Err().Error()
+	}
+}
+
+func (b *BridgeHub) PollNext(timeout time.Duration) map[string]any {
+	select {
+	case t := <-b.taskCh:
+		return map[string]any{
+			"task_id": t.TaskID, "sub_id": t.SubID, "model": t.Model,
+			"system_prompt": t.SystemPrompt, "user_prompt": t.UserPrompt,
+		}
+	case <-time.After(timeout):
+		return nil
+	}
+}
+
+func (b *BridgeHub) PushChunk(taskID, delta string) {
+	b.mu.Lock()
+	t := b.inflight[taskID]
+	b.mu.Unlock()
+	if t != nil && t.OnChunk != nil && delta != "" {
+		t.OnChunk(delta)
+	}
+}
+
+func (b *BridgeHub) Complete(taskID, content, errStr string) {
+	b.mu.Lock()
+	t := b.inflight[taskID]
+	b.mu.Unlock()
+	if t != nil {
+		select {
+		case t.DoneCh <- [2]string{content, errStr}:
+		default:
+		}
+	}
+}
+
+type relayResult struct {
+	Content         string
+	UseDemoFallback bool
+}
+
+type ManualRelayBroker struct {
+	mu      sync.Mutex
+	pending map[string]chan relayResult
+}
+
+func NewManualRelayBroker() *ManualRelayBroker {
+	return &ManualRelayBroker{pending: map[string]chan relayResult{}}
+}
+
+func (r *ManualRelayBroker) Create(phaseLabel, seatID, seatName, targetApp, prompt string) (string, map[string]any) {
+	rid := "rel_" + randomHex(5)
+	r.mu.Lock()
+	r.pending[rid] = make(chan relayResult, 1)
+	r.mu.Unlock()
+	meta := map[string]any{
+		"relay_id":    rid,
+		"phase_label": phaseLabel,
+		"seat_id":     seatID,
+		"seat_name":   seatName,
+		"target_app":  targetApp,
+		"prompt":      prompt,
+	}
+	return rid, meta
+}
+
+func (r *ManualRelayBroker) Wait(ctx context.Context, rid string) (string, bool) {
+	r.mu.Lock()
+	ch := r.pending[rid]
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.pending, rid)
+		r.mu.Unlock()
+	}()
+	if ch == nil {
+		return "", true
+	}
+	select {
+	case res := <-ch:
+		return res.Content, res.UseDemoFallback
+	case <-time.After(15 * time.Minute):
+		return "", true
+	case <-ctx.Done():
+		return "", true
+	}
+}
+
+func (r *ManualRelayBroker) Submit(rid, content string, useFallback bool) bool {
+	r.mu.Lock()
+	ch, ok := r.pending[rid]
+	r.mu.Unlock()
+	if !ok || ch == nil {
+		return false
+	}
+	select {
+	case ch <- relayResult{Content: strings.TrimSpace(content), UseDemoFallback: useFallback}:
+		return true
+	default:
+		return false
+	}
+}
+
+// ============================================================================
+// Endpoint Resolution & HTTP Streaming (OpenAI + Anthropic + Subscription CLI)
+// ============================================================================
+
+type ResolvedEndpoint struct {
+	Provider   string
+	Model      string
+	Transport  string // URL or "local_cli" or "remote_bridge" or "manual_relay"
+	KeyOrBin   string
+	RoutedNote string
+}
+
+var apiToSubEquiv = map[string]string{
+	"openai":    "chatgpt_sub",
+	"anthropic": "claude_sub",
+	"gemini":    "antigravity_sub",
+}
+
+var openRouterEquiv = map[string]string{
+	"openai": "openai/gpt-4o", "chatgpt_sub": "openai/gpt-4o",
+	"anthropic": "anthropic/claude-sonnet-4", "claude_sub": "anthropic/claude-sonnet-4",
+	"gemini": "google/gemini-2.5-pro", "antigravity_sub": "google/gemini-2.5-pro",
+	"deepseek": "deepseek/deepseek-r1",
+}
+
+var siliconFlowEquiv = map[string]string{
+	"openai": "deepseek-ai/DeepSeek-V3", "chatgpt_sub": "deepseek-ai/DeepSeek-V3",
+	"anthropic": "Qwen/Qwen2.5-72B-Instruct", "claude_sub": "Qwen/Qwen2.5-72B-Instruct",
+	"gemini": "THUDM/glm-4-9b-chat", "antigravity_sub": "THUDM/glm-4-9b-chat",
+	"deepseek": "deepseek-ai/DeepSeek-R1",
+}
+
+func ResolveEffectiveEndpoint(reqProv, reqModel string, snap StoredSettings, seatIdx int, bridge *BridgeHub) ResolvedEndpoint {
+	if snap.ForceDemoMode {
+		return ResolvedEndpoint{Provider: "demo", Model: reqModel, RoutedNote: "沙盒演示模式"}
+	}
+	if reqProv == "manual_relay" {
+		return ResolvedEndpoint{Provider: "manual_relay", Model: reqModel, Transport: "manual_relay", RoutedNote: "桌面/网页手动接力"}
+	}
+
+	subTransport := func(subID string) (string, string) {
+		if bin := FindSubscriptionBinary(subID, snap.CLIPaths[subID]); bin != "" {
+			return "local_cli", bin
+		}
+		if bridge != nil && bridge.HasCapability(subID) {
+			return "remote_bridge", ""
+		}
+		return "", ""
+	}
+
+	isReady := func(pid string) bool {
+		switch pid {
+		case "manual_relay":
+			return false
+		case "chatgpt_sub", "claude_sub", "antigravity_sub":
+			tr, _ := subTransport(pid)
+			return tr != ""
+		case "ollama":
+			return snap.OllamaEnabled
+		case "custom":
+			return strings.TrimSpace(snap.CustomBaseURL) != ""
+		default:
+			return snap.Keys[pid] != ""
+		}
+	}
+
+	endpointFor := func(pid, modelID string) ResolvedEndpoint {
+		if pid == "chatgpt_sub" || pid == "claude_sub" || pid == "antigravity_sub" {
+			tr, bin := subTransport(pid)
+			note := "本机订阅 CLI 直调"
+			if tr == "remote_bridge" {
+				note = "通过本机桥接器订阅"
+			}
+			return ResolvedEndpoint{Provider: pid, Model: modelID, Transport: tr, KeyOrBin: bin, RoutedNote: note}
+		}
+		if pid == "ollama" {
+			return ResolvedEndpoint{Provider: pid, Model: modelID, Transport: strings.TrimRight(snap.OllamaBaseURL, "/"), KeyOrBin: "ollama"}
+		}
+		if pid == "custom" {
+			return ResolvedEndpoint{Provider: pid, Model: modelID, Transport: strings.TrimRight(snap.CustomBaseURL, "/"), KeyOrBin: snap.Keys["custom"]}
+		}
+		meta := ProviderCatalog[pid]
+		return ResolvedEndpoint{Provider: pid, Model: modelID, Transport: strings.TrimRight(meta.BaseURL, "/"), KeyOrBin: snap.Keys[pid]}
+	}
+
+	if _, exists := ProviderCatalog[reqProv]; exists && isReady(reqProv) {
+		return endpointFor(reqProv, reqModel)
+	}
+	if eqSub, ok := apiToSubEquiv[reqProv]; ok && isReady(eqSub) {
+		ep := endpointFor(eqSub, "default")
+		ep.RoutedNote = "自动复用" + ProviderCatalog[eqSub].Name
+		return ep
+	}
+	for apiPid, subPid := range apiToSubEquiv {
+		if reqProv == subPid && isReady(apiPid) {
+			ep := endpointFor(apiPid, ProviderCatalog[apiPid].RecommendedModels[0])
+			ep.RoutedNote = "回退至已配置的 " + ProviderCatalog[apiPid].Name + " API"
+			return ep
+		}
+	}
+	if isReady("openrouter") {
+		m := reqModel
+		if !strings.Contains(m, "/") {
+			m = firstNonEmpty(openRouterEquiv[reqProv], "openai/gpt-4o")
+		}
+		ep := endpointFor("openrouter", m)
+		ep.RoutedNote = "通过 OpenRouter 驱动 (" + m + ")"
+		return ep
+	}
+	if isReady("siliconflow") {
+		m := reqModel
+		if !strings.Contains(m, "/") {
+			m = firstNonEmpty(siliconFlowEquiv[reqProv], "deepseek-ai/DeepSeek-V3")
+		}
+		ep := endpointFor("siliconflow", m)
+		ep.RoutedNote = "通过硅基流动驱动 (" + m + ")"
+		return ep
+	}
+	var readyList []string
+	for _, pid := range ProviderOrder {
+		if isReady(pid) {
+			readyList = append(readyList, pid)
+		}
+	}
+	if len(readyList) > 0 {
+		picked := readyList[seatIdx%len(readyList)]
+		recs := ProviderCatalog[picked].RecommendedModels
+		m := "default"
+		if picked == "custom" {
+			m = snap.CustomModelHint
+		} else if len(recs) > 0 {
+			m = recs[seatIdx%len(recs)]
+		}
+		ep := endpointFor(picked, m)
+		ep.RoutedNote = "自动路由至 " + ProviderCatalog[picked].Name
+		return ep
+	}
+	return ResolvedEndpoint{Provider: "demo", Model: reqModel, RoutedNote: "沙盒推演"}
+}
+
+type LLMResult struct {
+	Content   string
+	Reasoning string
+	LatencyMs int
+	Tokens    int
+	Error     string
+}
+
+func CallLiveModel(
+	ctx context.Context,
+	ep ResolvedEndpoint,
+	sysPrompt, usrPrompt string,
+	temperature float64,
+	maxTokens int,
+	onChunk func(string),
+	bridge *BridgeHub,
+) LLMResult {
+	meta := ProviderCatalog[ep.Provider]
+	if meta.Protocol == "subscription_cli" {
+		var content, errStr string
+		var lat int
+		if ep.Transport == "remote_bridge" && bridge != nil {
+			content, lat, errStr = bridge.Dispatch(ctx, ep.Provider, ep.Model, sysPrompt, usrPrompt, onChunk)
+		} else {
+			content, lat, errStr = RunSubscriptionCLI(ctx, ep.Provider, ep.Model, sysPrompt, usrPrompt, ep.KeyOrBin, onChunk)
+		}
+		toks := (len(content) + len(usrPrompt)) / 3
+		return LLMResult{Content: content, LatencyMs: lat, Tokens: toks, Error: errStr}
+	}
+	if meta.Protocol == "anthropic" {
+		return streamAnthropicHTTP(ctx, ep, sysPrompt, usrPrompt, temperature, maxTokens, onChunk)
+	}
+	return streamOpenAIHTTP(ctx, ep, sysPrompt, usrPrompt, temperature, maxTokens, onChunk)
+}
+
+func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPrompt string, temp float64, maxToks int, onChunk func(string)) LLMResult {
+	t0 := time.Now()
+	var msgs []map[string]string
+	if sysPrompt != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": sysPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": usrPrompt})
+
+	body := map[string]any{"model": ep.Model, "messages": msgs, "stream": true}
+	lowM := strings.ToLower(ep.Model)
+	if !strings.Contains(lowM, "o1") && !strings.Contains(lowM, "o3") && !strings.Contains(lowM, "reasoner") {
+		body["temperature"] = temp
+		body["max_tokens"] = maxToks
+	}
+
+	b, _ := json.Marshal(body)
+	cctx, cancel := context.WithTimeout(ctx, 110*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, ep.Transport+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return LLMResult{Error: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if ep.KeyOrBin != "" {
+		req.Header.Set("Authorization", "Bearer "+ep.KeyOrBin)
+	}
+	if ep.Provider == "openrouter" {
+		req.Header.Set("HTTP-Referer", "https://agora-council.local")
+		req.Header.Set("X-Title", "Agora Council")
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+	}
+
+	var outBuf, reasonBuf strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(line[5:])
+		if data == "[DONE]" || data == "" {
+			continue
+		}
+		var pkt map[string]any
+		if json.Unmarshal([]byte(data), &pkt) != nil {
+			continue
+		}
+		choices, _ := pkt["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		c0, _ := choices[0].(map[string]any)
+		delta, _ := c0["delta"].(map[string]any)
+		if rc := asString(delta["reasoning_content"]); rc != "" {
+			reasonBuf.WriteString(rc)
+		}
+		if piece, ok := delta["content"].(string); ok && piece != "" {
+			outBuf.WriteString(piece)
+			if onChunk != nil {
+				onChunk(piece)
+			}
+		}
+	}
+	txt := strings.TrimSpace(outBuf.String())
+	return LLMResult{
+		Content:   txt,
+		Reasoning: strings.TrimSpace(reasonBuf.String()),
+		LatencyMs: int(time.Since(t0).Milliseconds()),
+		Tokens:    maxInt(1, (len(txt)+len(usrPrompt))/3),
+	}
+}
+
+func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPrompt string, temp float64, maxToks int, onChunk func(string)) LLMResult {
+	t0 := time.Now()
+	if temp > 1.0 {
+		temp = 1.0
+	}
+	body := map[string]any{
+		"model":       ep.Model,
+		"max_tokens":  maxToks,
+		"temperature": temp,
+		"messages":    []map[string]string{{"role": "user", "content": usrPrompt}},
+		"stream":      true,
+	}
+	if sysPrompt != "" {
+		body["system"] = sysPrompt
+	}
+	b, _ := json.Marshal(body)
+	cctx, cancel := context.WithTimeout(ctx, 110*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, ep.Transport+"/messages", bytes.NewReader(b))
+	if err != nil {
+		return LLMResult{Error: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", ep.KeyOrBin)
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+	}
+
+	var outBuf strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		var pkt map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(line[5:])), &pkt) != nil {
+			continue
+		}
+		if asString(pkt["type"]) == "content_block_delta" {
+			if delta, ok := pkt["delta"].(map[string]any); ok {
+				if piece, ok := delta["text"].(string); ok && piece != "" {
+					outBuf.WriteString(piece)
+					if onChunk != nil {
+						onChunk(piece)
+					}
+				}
+			}
+		}
+	}
+	txt := strings.TrimSpace(outBuf.String())
+	return LLMResult{
+		Content:   txt,
+		LatencyMs: int(time.Since(t0).Milliseconds()),
+		Tokens:    maxInt(1, (len(txt)+len(usrPrompt))/3),
+	}
+}

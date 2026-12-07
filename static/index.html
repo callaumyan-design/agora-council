@@ -60,8 +60,11 @@
         </div>
 
         <div class="topbar-actions">
-          <a id="link-download-local-zip" class="btn-secondary" href="/api/download/portable.zip" download title="下载完整项目到你本地电脑，双击即可直接调用本机 GPT/Claude/Antigravity 订阅">
-            ⬇ 下载本机运行包 (.zip)
+          <a id="link-download-win-exe" class="btn-primary" style="padding: 6px 13px; font-size: 12.5px; text-decoration: none;" href="/api/download/AgoraCouncil.exe" download="AgoraCouncil.exe" title="无需安装 Python 或任何环境，在 Windows 10/11 双击即可直接运行并调用本机订阅">
+            ⬇ 下载 Windows 独立版 (.exe)
+          </a>
+          <a id="link-download-local-zip" class="btn-secondary" href="/api/download/portable.zip" download title="下载跨平台源码运行包 (Windows/macOS/Linux)">
+            源码包 (.zip)
           </a>
           <div id="topbar-export-actions" class="topbar-actions" hidden>
             <a id="link-export-md" class="btn-secondary" href="#" download>导出决策白皮书 (.md)</a>
@@ -295,7 +298,7 @@
               <strong>四种官方合规方式调用你本机电脑的 ChatGPT / Claude / Antigravity 订阅（零 API 扣费）：</strong>
             </div>
             <div style="font-size: 12.5px; line-height: 1.6;">
-              1. <strong>推荐 · 本机直跑自动识别</strong>：点击 <a href="/api/download/portable.zip" download style="color:var(--accent-primary);font-weight:600;">下载本机完整运行包 (.zip)</a> 到你自己的电脑，双击 <code>start.bat</code> (Windows) 或 <code>start_mac.command</code> / <code>./start.sh</code> (Mac/Linux)，自动直调你本机登录的 <code>codex</code>、<code>claude</code> 与 <code>agy</code>。<br />
+              1. <strong>最省心 · Windows 独立单文件 EXE 直跑</strong>：直接点击 <a href="/api/download/AgoraCouncil.exe" download="AgoraCouncil.exe" style="color:var(--accent-primary);font-weight:700;">⬇ 下载 AgoraCouncil.exe (单文件免安装版)</a>（或 <a href="/api/download/AgoraCouncil-Windows-x64.zip" download style="color:var(--accent-primary);font-weight:600;">Windows 压缩包 .zip</a> / <a href="/api/download/portable.zip" download style="color:var(--accent-primary);">Mac&Linux 源码包</a>），在你的电脑双击运行，无需安装 Python，自动弹出浏览器并直调本机已登录的 <code>codex</code>、<code>claude</code> 与 <code>agy</code>。<br />
               2. <strong>远程单文件桥接</strong>：若服务端运行在云端/容器，在你本地电脑下载并运行下方桥接脚本，即可把本机三大订阅实时桥接至当前页面。<br />
               3. <strong>免安装 CLI · 网页/桌面窗口接力</strong>：直接点击下方「启用桌面/网页窗口接力阵容」，在每阶段一键复制提示词到你打开的 ChatGPT / Claude / Antigravity 窗口并粘贴回传。<br />
               4. <strong>MCP 原生驻场</strong>：将本系统的 <code>agora-mcp</code> 挂载至你本地 Antigravity (<code>~/.gemini/config/mcp_config.json</code>) 或 Claude Desktop。

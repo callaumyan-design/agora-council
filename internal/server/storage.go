@@ -1,0 +1,502 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type StoredSettings struct {
+	Keys                  map[string]string `json:"keys"`
+	DisconnectedProviders map[string]bool   `json:"disconnected_providers"`
+	CLIPaths              map[string]string `json:"cli_paths"`
+	CustomBaseURL         string            `json:"custom_base_url"`
+	CustomModelHint       string            `json:"custom_model_hint"`
+	OllamaBaseURL         string            `json:"ollama_base_url"`
+	OllamaEnabled         bool              `json:"ollama_enabled"`
+	ForceDemoMode         bool              `json:"force_demo_mode"`
+	DefaultSeats          []SeatConfig      `json:"default_seats"`
+	ArbiterProvider       string            `json:"arbiter_provider"`
+	ArbiterModel          string            `json:"arbiter_model"`
+	BridgeToken           string            `json:"bridge_token"`
+}
+
+type Storage struct {
+	mu          sync.RWMutex
+	dataDir     string
+	settings    StoredSettings
+	sessionsDir string
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func maskSecret(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return strings.Repeat("*", len(s))
+	}
+	return s[:4] + "..." + s[len(s)-4:]
+}
+
+func DefaultDataDir() string {
+	if envDir := os.Getenv("AGORA_DATA_DIR"); envDir != "" {
+		return envDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "agora_data"
+	}
+	return filepath.Join(home, ".agora-council")
+}
+
+func NewStorage(dataDir string) (*Storage, error) {
+	if dataDir == "" {
+		dataDir = DefaultDataDir()
+	}
+	sessDir := filepath.Join(dataDir, "sessions")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		return nil, err
+	}
+	st := &Storage{
+		dataDir:     dataDir,
+		sessionsDir: sessDir,
+		settings: StoredSettings{
+			Keys:                  map[string]string{},
+			DisconnectedProviders: map[string]bool{},
+			CLIPaths:              map[string]string{},
+			CustomBaseURL:         os.Getenv("CUSTOM_OPENAI_BASE_URL"),
+			CustomModelHint:       "gpt-4o",
+			OllamaBaseURL:         firstNonEmpty(os.Getenv("OLLAMA_BASE_URL"), "http://localhost:11434/v1"),
+			DefaultSeats:          DefaultSeats(),
+			ArbiterProvider:       "auto",
+			ArbiterModel:          "auto",
+			BridgeToken:           "agb_" + randomHex(12),
+		},
+	}
+	st.loadSettingsFromDisk()
+	st.saveSettingsToDisk()
+	return st, nil
+}
+
+func (s *Storage) DataDir() string {
+	return s.dataDir
+}
+
+func (s *Storage) settingsFile() string {
+	return filepath.Join(s.dataDir, "settings.json")
+}
+
+func (s *Storage) loadSettingsFromDisk() {
+	raw, err := os.ReadFile(s.settingsFile())
+	if err != nil {
+		return
+	}
+	var loaded StoredSettings
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return
+	}
+	if loaded.Keys == nil {
+		loaded.Keys = map[string]string{}
+	}
+	if loaded.DisconnectedProviders == nil {
+		loaded.DisconnectedProviders = map[string]bool{}
+	}
+	if loaded.CLIPaths == nil {
+		loaded.CLIPaths = map[string]string{}
+	}
+	if len(loaded.DefaultSeats) < 2 {
+		loaded.DefaultSeats = DefaultSeats()
+	}
+	if loaded.OllamaBaseURL == "" {
+		loaded.OllamaBaseURL = "http://localhost:11434/v1"
+	}
+	if loaded.BridgeToken == "" {
+		loaded.BridgeToken = "agb_" + randomHex(12)
+	}
+	s.settings = loaded
+}
+
+func (s *Storage) saveSettingsToDisk() {
+	b, err := json.MarshalIndent(s.settings, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.settingsFile() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err == nil {
+		_ = os.Rename(tmp, s.settingsFile())
+	}
+}
+
+func (s *Storage) BridgeToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.settings.BridgeToken
+}
+
+func (s *Storage) EffectiveSettingsSnapshot() StoredSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	effKeys := map[string]string{}
+	for pid, meta := range ProviderCatalog {
+		if v, ok := s.settings.Keys[pid]; ok && strings.TrimSpace(v) != "" {
+			effKeys[pid] = strings.TrimSpace(v)
+		} else if !s.settings.DisconnectedProviders[pid] && meta.EnvVar != "" {
+			if ev := strings.TrimSpace(os.Getenv(meta.EnvVar)); ev != "" {
+				effKeys[pid] = ev
+			}
+		}
+	}
+	cliPaths := map[string]string{}
+	for k, v := range s.settings.CLIPaths {
+		cliPaths[k] = v
+	}
+	seats := make([]SeatConfig, len(s.settings.DefaultSeats))
+	copy(seats, s.settings.DefaultSeats)
+
+	cp := s.settings
+	cp.Keys = effKeys
+	cp.CLIPaths = cliPaths
+	cp.DefaultSeats = seats
+	return cp
+}
+
+func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
+	snap := s.EffectiveSettingsSnapshot()
+	provStatus := map[string]any{}
+	anyLive := false
+
+	for _, pid := range ProviderOrder {
+		meta := ProviderCatalog[pid]
+		configured := false
+		masked := ""
+
+		switch {
+		case pid == "chatgpt_sub" || pid == "claude_sub" || pid == "antigravity_sub":
+			bin := FindSubscriptionBinary(pid, snap.CLIPaths[pid])
+			bridged := bridge != nil && bridge.HasCapability(pid)
+			configured = bin != "" || bridged
+			if bin != "" {
+				masked = fmt.Sprintf("本机直连 (%s)", filepath.Base(bin))
+			} else if bridged {
+				masked = "远程本机桥接已就绪"
+			}
+		case pid == "manual_relay":
+			configured = true
+			masked = "复制粘贴接力就绪"
+		case pid == "ollama":
+			configured = snap.OllamaEnabled
+			if configured {
+				masked = snap.OllamaBaseURL
+			}
+		case pid == "custom":
+			configured = strings.TrimSpace(snap.CustomBaseURL) != ""
+			if snap.Keys["custom"] != "" {
+				masked = maskSecret(snap.Keys["custom"])
+			} else if configured {
+				masked = "免密端点"
+			}
+		default:
+			if snap.Keys[pid] != "" {
+				configured = true
+				masked = maskSecret(snap.Keys[pid])
+			}
+		}
+
+		if configured && pid != "manual_relay" {
+			anyLive = true
+		}
+
+		provStatus[pid] = map[string]any{
+			"configured":         configured,
+			"masked_key":         masked,
+			"protocol":           meta.Protocol,
+			"name":               meta.Name,
+			"badge":              meta.Badge,
+			"recommended_models": meta.RecommendedModels,
+		}
+	}
+
+	usesManual := false
+	for _, seat := range snap.DefaultSeats {
+		if seat.Provider == "manual_relay" {
+			usesManual = true
+		}
+	}
+
+	return map[string]any{
+		"providers":           provStatus,
+		"any_live_provider":   anyLive || usesManual,
+		"effective_live_mode": (anyLive || usesManual) && !snap.ForceDemoMode,
+		"force_demo_mode":     snap.ForceDemoMode,
+		"cli_paths":           snap.CLIPaths,
+		"custom_base_url":     snap.CustomBaseURL,
+		"custom_model_hint":   snap.CustomModelHint,
+		"ollama_base_url":     snap.OllamaBaseURL,
+		"ollama_enabled":      snap.OllamaEnabled,
+		"default_seats":       snap.DefaultSeats,
+		"arbiter_provider":    snap.ArbiterProvider,
+		"arbiter_model":       snap.ArbiterModel,
+	}
+}
+
+func (s *Storage) UpdateSettings(payload map[string]any, bridge *BridgeHub) map[string]any {
+	s.mu.Lock()
+	if keysMap, ok := payload["keys"].(map[string]any); ok {
+		for pid, rawVal := range keysMap {
+			if rawVal == nil {
+				continue
+			}
+			val := strings.TrimSpace(asString(rawVal))
+			if val == "" {
+				delete(s.settings.Keys, pid)
+				s.settings.DisconnectedProviders[pid] = true
+			} else {
+				s.settings.Keys[pid] = val
+				delete(s.settings.DisconnectedProviders, pid)
+			}
+		}
+	}
+	if pathsMap, ok := payload["cli_paths"].(map[string]any); ok {
+		for sid, rawVal := range pathsMap {
+			if rawVal == nil {
+				continue
+			}
+			val := strings.TrimSpace(asString(rawVal))
+			if val == "" {
+				delete(s.settings.CLIPaths, sid)
+			} else {
+				s.settings.CLIPaths[sid] = val
+			}
+		}
+	}
+	if v, ok := payload["custom_base_url"].(string); ok {
+		s.settings.CustomBaseURL = strings.TrimSpace(v)
+	}
+	if v, ok := payload["custom_model_hint"].(string); ok && v != "" {
+		s.settings.CustomModelHint = strings.TrimSpace(v)
+	}
+	if v, ok := payload["ollama_base_url"].(string); ok && v != "" {
+		s.settings.OllamaBaseURL = strings.TrimSpace(v)
+	}
+	if v, ok := payload["ollama_enabled"].(bool); ok {
+		s.settings.OllamaEnabled = v
+	}
+	if v, ok := payload["force_demo_mode"].(bool); ok {
+		s.settings.ForceDemoMode = v
+	}
+	if v, ok := payload["arbiter_provider"].(string); ok && v != "" {
+		s.settings.ArbiterProvider = v
+	}
+	if v, ok := payload["arbiter_model"].(string); ok && v != "" {
+		s.settings.ArbiterModel = v
+	}
+	if rawSeats, ok := payload["default_seats"]; ok && rawSeats != nil {
+		b, err := json.Marshal(rawSeats)
+		if err == nil {
+			var parsed []SeatConfig
+			if json.Unmarshal(b, &parsed) == nil && len(parsed) >= 2 {
+				s.settings.DefaultSeats = parsed
+			}
+		}
+	}
+	s.saveSettingsToDisk()
+	s.mu.Unlock()
+	return s.GetPublicSettings(bridge)
+}
+
+func utcISO() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05Z")
+}
+
+func (s *Storage) CreateSession(question, ctx, mode string, liveMode bool, seats []SeatConfig, parentID string) map[string]any {
+	sid := fmt.Sprintf("dec_%d_%s", time.Now().Unix(), randomHex(3))
+	now := utcISO()
+	firstLine := strings.Split(strings.TrimSpace(question), "\n")[0]
+	runes := []rune(firstLine)
+	if len(runes) > 56 {
+		runes = runes[:56]
+	}
+
+	payload := map[string]any{
+		"session_id":         sid,
+		"title":              string(runes),
+		"question":           question,
+		"context":            ctx,
+		"mode":               mode,
+		"status":             "running",
+		"live_mode":          liveMode,
+		"parent_session_id":  parentID,
+		"seats":              seats,
+		"aliases":            map[string]string{},
+		"proposals":          []any{},
+		"peer_reviews":       []any{},
+		"initial_scoreboard": nil,
+		"rebuttal_rounds":    []any{},
+		"final_votes":        []any{},
+		"final_scoreboard":   nil,
+		"synthesis":          nil,
+		"metrics": map[string]any{
+			"total_tokens":      0,
+			"total_calls":       0,
+			"duration_sec":      0.0,
+			"convergence_curve": []any{},
+		},
+		"created_at": now,
+		"updated_at": now,
+	}
+	s.SaveSession(payload)
+	return payload
+}
+
+func (s *Storage) sessionPath(sid string) string {
+	safe := filepath.Base(sid)
+	return filepath.Join(s.sessionsDir, safe+".json")
+}
+
+func (s *Storage) SaveSession(payload map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sid := asString(payload["session_id"])
+	if sid == "" {
+		return
+	}
+	payload["updated_at"] = utcISO()
+	b, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return
+	}
+	fp := s.sessionPath(sid)
+	tmp := fp + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err == nil {
+		_ = os.Rename(tmp, fp)
+	}
+}
+
+func (s *Storage) GetSession(sid string) map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	raw, err := os.ReadFile(s.sessionPath(sid))
+	if err != nil {
+		return nil
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+func (s *Storage) ListSessions(limit int) []map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries, err := os.ReadDir(s.sessionsDir)
+	if err != nil {
+		return []map[string]any{}
+	}
+	var list []map[string]any
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.sessionsDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		cIdx := 0
+		kw := 0.0
+		if sb, ok := obj["final_scoreboard"].(map[string]any); ok && sb != nil {
+			if f, ok := sb["consensus_index"].(float64); ok {
+				cIdx = int(f)
+			}
+			if f, ok := sb["kendalls_w"].(float64); ok {
+				kw = f
+			}
+		} else if sb, ok := obj["initial_scoreboard"].(map[string]any); ok && sb != nil {
+			if f, ok := sb["consensus_index"].(float64); ok {
+				cIdx = int(f)
+			}
+			if f, ok := sb["kendalls_w"].(float64); ok {
+				kw = f
+			}
+		}
+		list = append(list, map[string]any{
+			"session_id":        obj["session_id"],
+			"title":             obj["title"],
+			"question":          obj["question"],
+			"mode":              obj["mode"],
+			"status":            obj["status"],
+			"live_mode":         obj["live_mode"],
+			"consensus_index":   cIdx,
+			"kendalls_w":        kw,
+			"parent_session_id": obj["parent_session_id"],
+			"created_at":        obj["created_at"],
+			"updated_at":        obj["updated_at"],
+		})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return asString(list[i]["created_at"]) > asString(list[j]["created_at"])
+	})
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	return list
+}
+
+func (s *Storage) DeleteSession(sid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return os.Remove(s.sessionPath(sid)) == nil
+}
+
+func ExportSessionMarkdown(sess map[string]any) string {
+	var sb strings.Builder
+	title := asString(sess["title"])
+	sb.WriteString("# 枢机决策白皮书：" + title + "\n\n")
+	sb.WriteString("- **会话 ID**：`" + asString(sess["session_id"]) + "`\n")
+	sb.WriteString("- **决策协议**：" + asString(sess["mode"]) + "\n")
+	sb.WriteString("- **生成时间**：" + asString(sess["updated_at"]) + "\n\n")
+	sb.WriteString("## 一、核心决策命题\n\n" + asString(sess["question"]) + "\n")
+	if ctx := asString(sess["context"]); ctx != "" {
+		sb.WriteString("\n### 补充背景与约束条件\n\n" + ctx + "\n")
+	}
+	if syn, ok := sess["synthesis"].(map[string]any); ok && syn != nil {
+		sb.WriteString("\n---\n\n## 二、首席枢机裁决官 · 共同最优解（" + asString(syn["arbiter_name"]) + "）\n\n")
+		sb.WriteString(asString(syn["content"]) + "\n")
+	}
+	if props, ok := sess["proposals"].([]any); ok && len(props) > 0 {
+		sb.WriteString("\n---\n\n## 三、各席位独立盲评立论\n")
+		for _, item := range props {
+			if p, ok := item.(map[string]any); ok {
+				sb.WriteString(fmt.Sprintf("\n### %s（方案 %s · %s）\n\n%s\n",
+					asString(p["display_name"]), asString(p["alias"]), asString(p["stance_name"]), asString(p["content"])))
+			}
+		}
+	}
+	return sb.String()
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return b
+}

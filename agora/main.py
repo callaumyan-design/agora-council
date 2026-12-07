@@ -275,6 +275,28 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         headers = {"Content-Disposition": 'attachment; filename="agora-council-local.zip"'}
         return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
+    @app.get("/api/download/AgoraCouncil.exe")
+    async def download_windows_exe() -> FileResponse:
+        exe_path = ROOT_DIR / "dist" / "AgoraCouncil.exe"
+        if not exe_path.exists():
+            raise HTTPException(status_code=404, detail="Windows EXE 尚未构建，请先运行 ./build_exe.sh")
+        return FileResponse(
+            path=str(exe_path),
+            media_type="application/vnd.microsoft.portable-executable",
+            filename="AgoraCouncil.exe",
+        )
+
+    @app.get("/api/download/AgoraCouncil-Windows-x64.zip")
+    async def download_windows_zip() -> FileResponse:
+        zip_path = ROOT_DIR / "dist" / "AgoraCouncil-Windows-x64.zip"
+        if not zip_path.exists():
+            raise HTTPException(status_code=404, detail="Windows 压缩包尚未构建，请先运行 ./build_exe.sh")
+        return FileResponse(
+            path=str(zip_path),
+            media_type="application/zip",
+            filename="AgoraCouncil-Windows-x64.zip",
+        )
+
     # --- Cloud/Local HTTP API Test & Session Endpoints ---
 
     @app.post("/api/providers/test")

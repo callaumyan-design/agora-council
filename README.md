@@ -62,7 +62,15 @@
 
 ## 快速启动
 
-### 方式一：一键脚本启动（推荐）
+### 方式零：Windows 独立单文件免安装版（`AgoraCouncil.exe`）
+
+无需在 Windows 上安装 Python 或 Node.js，直接下载或构建单文件可执行程序 [`dist/AgoraCouncil.exe`](file:///home/antigravity/agora-council/dist/AgoraCouncil.exe)（也可直接从运行中的 Web 界面右上角点击 **`⬇ 下载 Windows 独立版 (.exe)`** 下载）：
+
+- **双击运行**：在 Windows 10/11 双击 `AgoraCouncil.exe` 即可自动弹出浏览器并扫描本机已登录的 `codex` (ChatGPT 订阅)、`claude` (Claude 订阅) 与 `agy` / `gemini` (Antigravity 订阅)。
+- **挂载 MCP**：支持 `AgoraCouncil.exe --mcp` 直接作为标准 MCP 服务挂载进 Windows 版 Antigravity IDE 或 Claude Desktop。
+- **重新交叉编译**：执行 `./build_exe.sh` 即可重新生成 `dist/AgoraCouncil.exe` 与 `dist/AgoraCouncil-Windows-x64.zip`。
+
+### 方式一：一键脚本启动（macOS / Linux / Windows 源码版）
 
 ```bash
 ./start.sh

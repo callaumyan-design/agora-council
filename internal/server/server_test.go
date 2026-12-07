@@ -1,0 +1,126 @@
+package server_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	agoracouncil "agora-council"
+	"agora-council/internal/server"
+)
+
+func TestScoringAndOptionExtraction(t *testing.T) {
+	_, optA, optB, _ := server.ExtractTopicAndOptions(
+		"初创团队做企业级 AI 产品，应优先切入高客单价私有化部署大客户，还是坚持公有云标准化 PLG 订阅？", "",
+	)
+	if optA != "切入高客单价私有化部署大客户" {
+		t.Fatalf("unexpected optA: %s", optA)
+	}
+	if optB != "坚持公有云标准化 PLG 订阅" {
+		t.Fatalf("unexpected optB: %s", optB)
+	}
+
+	aliases := []string{"Alpha", "Beta", "Gamma", "Delta"}
+	meta := map[string]server.SeatConfig{
+		"Alpha": {SeatID: "s1", DisplayName: "A"},
+		"Beta":  {SeatID: "s2", DisplayName: "B"},
+		"Gamma": {SeatID: "s3", DisplayName: "C"},
+		"Delta": {SeatID: "s4", DisplayName: "D"},
+	}
+
+	uni := [][]string{aliases, aliases, aliases, aliases}
+	sb := server.ComputeConsensusScoreboard(aliases, meta, uni, nil)
+	if sb.KendallsW != 1.0 || sb.ConsensusIndex != 100 {
+		t.Fatalf("expected W=1.0, idx=100, got W=%v, idx=%v", sb.KendallsW, sb.ConsensusIndex)
+	}
+
+	cyclic := [][]string{
+		{"Alpha", "Beta", "Gamma", "Delta"},
+		{"Beta", "Gamma", "Delta", "Alpha"},
+		{"Gamma", "Delta", "Alpha", "Beta"},
+		{"Delta", "Alpha", "Beta", "Gamma"},
+	}
+	sbDiv := server.ComputeConsensusScoreboard(aliases, meta, cyclic, nil)
+	if sbDiv.KendallsW != 0.0 {
+		t.Fatalf("expected W=0.0, got %v", sbDiv.KendallsW)
+	}
+}
+
+func TestStandaloneServerEndToEnd(t *testing.T) {
+	st, err := server.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := server.NewAppServer(st, agoracouncil.EmbeddedStatic, agoracouncil.EmbeddedBridgeScript)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// 1. Embedded index.html
+	resIdx, err := http.Get(ts.URL + "/")
+	if err != nil || resIdx.StatusCode != 200 {
+		t.Fatalf("index page failed: %v", err)
+	}
+	idxBytes, _ := io.ReadAll(resIdx.Body)
+	resIdx.Body.Close()
+	if !strings.Contains(string(idxBytes), "枢机 · Agora") {
+		t.Fatalf("embedded index.html missing expected title")
+	}
+
+	// 2. Masked API key safety
+	secret := "sk-win-exe-secret-8899"
+	putBody, _ := json.Marshal(map[string]any{
+		"keys":            map[string]string{"deepseek": secret},
+		"force_demo_mode": true,
+	})
+	reqPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", bytes.NewReader(putBody))
+	resPut, err := http.DefaultClient.Do(reqPut)
+	if err != nil || resPut.StatusCode != 200 {
+		t.Fatalf("PUT settings failed: %v", err)
+	}
+	putRespBytes, _ := io.ReadAll(resPut.Body)
+	resPut.Body.Close()
+	if strings.Contains(string(putRespBytes), secret) {
+		t.Fatalf("plaintext secret leaked in settings response!")
+	}
+
+	// 3. Full 5-phase SSE Deliberation Stream
+	delibBody, _ := json.Marshal(map[string]any{
+		"question":        "初创公司应该优先切入私有化大客户，还是坚持公有云 PLG 订阅？",
+		"context":         "9人团队，14个月现金流",
+		"mode":            "deep_debate",
+		"rebuttal_rounds": 2,
+	})
+	resStream, err := http.Post(ts.URL+"/api/deliberate/stream", "application/json", bytes.NewReader(delibBody))
+	if err != nil || resStream.StatusCode != 200 {
+		t.Fatalf("SSE stream failed: %v", err)
+	}
+	streamBytes, _ := io.ReadAll(resStream.Body)
+	resStream.Body.Close()
+	streamTxt := string(streamBytes)
+	if !strings.Contains(streamTxt, `"type":"synthesis_ready"`) || !strings.Contains(streamTxt, "data: [DONE]") {
+		t.Fatalf("SSE stream incomplete: %s", streamTxt[:min(400, len(streamTxt))])
+	}
+
+	// 4. Verify saved session & Markdown export
+	resList, _ := http.Get(ts.URL + "/api/sessions")
+	var listObj struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	_ = json.NewDecoder(resList.Body).Decode(&listObj)
+	resList.Body.Close()
+	if len(listObj.Sessions) != 1 {
+		t.Fatalf("expected 1 saved session, got %d", len(listObj.Sessions))
+	}
+	sid, _ := listObj.Sessions[0]["session_id"].(string)
+
+	resMD, _ := http.Get(ts.URL + "/api/sessions/" + sid + "/export.md")
+	mdBytes, _ := io.ReadAll(resMD.Body)
+	resMD.Body.Close()
+	if !strings.Contains(string(mdBytes), "枢机决策白皮书") {
+		t.Fatalf("markdown export missing header")
+	}
+}

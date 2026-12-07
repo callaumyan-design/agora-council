@@ -237,3 +237,12 @@ async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
         assert "agora-council/start_mac.command" in names
         assert "agora-council/bridge/agora_local_bridge.py" in names
         assert "agora-council/agora/local_cli.py" in names
+
+    r_exe = client.get("/api/download/AgoraCouncil.exe")
+    assert r_exe.status_code == 200
+    assert r_exe.content[:2] == b"MZ"
+
+    r_win_zip = client.get("/api/download/AgoraCouncil-Windows-x64.zip")
+    assert r_win_zip.status_code == 200
+    assert r_win_zip.content[:2] == b"PK"
+
