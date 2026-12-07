@@ -246,3 +246,28 @@ async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
     assert r_win_zip.status_code == 200
     assert r_win_zip.content[:2] == b"PK"
 
+    r_mac_zip = client.get("/api/download/AgoraCouncil-macOS.zip")
+    assert r_mac_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_mac_zip.content)) as mzf:
+        mnames = set(mzf.namelist())
+        assert "AgoraCouncil.app/Contents/Info.plist" in mnames
+        assert "AgoraCouncil.app/Contents/Resources/AppIcon.icns" in mnames
+        assert "AgoraCouncil.app/Contents/MacOS/AgoraCouncil" in mnames
+        assert "AgoraCouncil.app/Contents/MacOS/agoracouncil-darwin-arm64" in mnames
+        assert "AgoraCouncil.app/Contents/MacOS/agoracouncil-darwin-amd64" in mnames
+        # Verify Apple icns magic header
+        assert mzf.read("AgoraCouncil.app/Contents/Resources/AppIcon.icns")[:4] == b"icns"
+        # Verify Unix executable bit (0755) is preserved inside zip so Finder launches without chmod errors
+        launcher_mode = (mzf.getinfo("AgoraCouncil.app/Contents/MacOS/AgoraCouncil").external_attr >> 16) & 0o111
+        assert launcher_mode == 0o111
+
+    # Verify raw Mach-O 64-bit magic bytes (0xFEEDFACF little-endian -> \xcf\xfa\xed\xfe)
+    r_arm64 = client.get("/api/download/agoracouncil-macos-arm64")
+    assert r_arm64.status_code == 200
+    assert r_arm64.content[:4] == b"\xcf\xfa\xed\xfe"
+
+    r_intel = client.get("/api/download/agoracouncil-macos-intel")
+    assert r_intel.status_code == 200
+    assert r_intel.content[:4] == b"\xcf\xfa\xed\xfe"
+
+

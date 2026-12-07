@@ -297,6 +297,39 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             filename="AgoraCouncil-Windows-x64.zip",
         )
 
+    @app.get("/api/download/AgoraCouncil-macOS.zip")
+    async def download_macos_app_zip() -> FileResponse:
+        zip_path = ROOT_DIR / "dist" / "AgoraCouncil-macOS.zip"
+        if not zip_path.exists():
+            raise HTTPException(status_code=404, detail="macOS 应用包尚未构建，请先运行 ./build_mac.sh")
+        return FileResponse(
+            path=str(zip_path),
+            media_type="application/zip",
+            filename="AgoraCouncil-macOS.zip",
+        )
+
+    @app.get("/api/download/agoracouncil-macos-arm64")
+    async def download_macos_arm64() -> FileResponse:
+        bin_path = ROOT_DIR / "dist" / "agoracouncil-macos-arm64"
+        if not bin_path.exists():
+            raise HTTPException(status_code=404, detail="macOS Apple Silicon 二进制尚未构建")
+        return FileResponse(
+            path=str(bin_path),
+            media_type="application/octet-stream",
+            filename="agoracouncil-macos-arm64",
+        )
+
+    @app.get("/api/download/agoracouncil-macos-intel")
+    async def download_macos_intel() -> FileResponse:
+        bin_path = ROOT_DIR / "dist" / "agoracouncil-macos-intel"
+        if not bin_path.exists():
+            raise HTTPException(status_code=404, detail="macOS Intel 二进制尚未构建")
+        return FileResponse(
+            path=str(bin_path),
+            media_type="application/octet-stream",
+            filename="agoracouncil-macos-intel",
+        )
+
     # --- Cloud/Local HTTP API Test & Session Endpoints ---
 
     @app.post("/api/providers/test")

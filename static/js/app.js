@@ -96,6 +96,7 @@ async function init() {
     ]);
     if (healthRes?.standalone_exe) {
       if (el("link-download-win-exe")) el("link-download-win-exe").hidden = true;
+      if (el("link-download-mac-app")) el("link-download-mac-app").hidden = true;
       if (el("link-download-local-zip")) el("link-download-local-zip").hidden = true;
     }
     state.catalog = catalog;

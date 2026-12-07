@@ -69,6 +69,9 @@ func main() {
 	}
 	url := fmt.Sprintf("http://%s:%d", displayHost, actualPort)
 
+	_ = os.WriteFile(storage.DataDir()+"/server.url", []byte(url), 0o600)
+	_ = os.WriteFile(storage.DataDir()+"/agora.pid", []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
+
 	snap := storage.EffectiveSettingsSnapshot()
 	subs := server.DetectLocalSubscriptions(snap.CLIPaths)
 

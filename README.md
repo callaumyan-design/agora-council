@@ -62,13 +62,16 @@
 
 ## 快速启动
 
-### 方式零：Windows 独立单文件免安装版（`AgoraCouncil.exe`）
+### 方式零：免安装独立桌面发行版（Windows `.exe` & macOS `.app`）
 
-无需在 Windows 上安装 Python 或 Node.js，直接下载或构建单文件可执行程序 [`dist/AgoraCouncil.exe`](file:///home/antigravity/agora-council/dist/AgoraCouncil.exe)（也可直接从运行中的 Web 界面右上角点击 **`⬇ 下载 Windows 独立版 (.exe)`** 下载）：
+无需安装 Python、Node.js 或任何运行库，所有前端与思辨引擎均已静态封装（可直接从运行中的 Web 界面右上角一键下载）：
 
-- **双击运行**：在 Windows 10/11 双击 `AgoraCouncil.exe` 即可自动弹出浏览器并扫描本机已登录的 `codex` (ChatGPT 订阅)、`claude` (Claude 订阅) 与 `agy` / `gemini` (Antigravity 订阅)。
-- **挂载 MCP**：支持 `AgoraCouncil.exe --mcp` 直接作为标准 MCP 服务挂载进 Windows 版 Antigravity IDE 或 Claude Desktop。
-- **重新交叉编译**：执行 `./build_exe.sh` 即可重新生成 `dist/AgoraCouncil.exe` 与 `dist/AgoraCouncil-Windows-x64.zip`。
+- **Windows 独立单文件版**：[`dist/AgoraCouncil.exe`](file:///home/antigravity/agora-council/dist/AgoraCouncil.exe)（双击即自动弹出浏览器并扫描本机已登录的 `codex` / `claude` / `agy` 订阅；支持 `AgoraCouncil.exe --mcp`）。
+- **macOS 原生通用应用版（Apple Silicon M1–M4 + Intel 二合一）**：[`dist/AgoraCouncil-macOS.zip`](file:///home/antigravity/agora-council/dist/AgoraCouncil-macOS.zip)
+  - 解压后内含原生 **`AgoraCouncil.app`**（带高清 `AppIcon.icns` 图标与自动芯片架构识别）、`首次打开一键解除Mac拦截并启动.command`（自动执行 `xattr -cr` 清除下载隔离标记）与 `停止枢机后台服务.command`。
+  - 针对 macOS Finder 启动环境自动注入 `/opt/homebrew/bin`、`~/.nvm`、`~/.volta`、`~/.local/bin` 等路径，确保直接识别你 Mac 上的订阅 CLI；支持 `/Applications/AgoraCouncil.app/Contents/MacOS/AgoraCouncil --mcp` 挂载至 Mac 版 Antigravity IDE。
+  - 同时提供终端单文件二进制：[`dist/agoracouncil-macos-arm64`](file:///home/antigravity/agora-council/dist/agoracouncil-macos-arm64)（M 系芯片）与 [`dist/agoracouncil-macos-intel`](file:///home/antigravity/agora-council/dist/agoracouncil-macos-intel)（Intel 芯片）。
+- **一键重构建全平台发行包**：执行 `./build_mac.sh`（同时构建 macOS + Windows 全套产物）或 `./build_exe.sh`。
 
 ### 方式一：一键脚本启动（macOS / Linux / Windows 源码版）
 

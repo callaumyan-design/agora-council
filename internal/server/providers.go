@@ -65,11 +65,22 @@ func extraSearchDirs() []string {
 	home, _ := os.UserHomeDir()
 	var dirs []string
 	if home != "" {
+		// Discover NVM node bins (sorted descending so newest Node comes first — essential for Finder-launched macOS .app!)
+		nvmGlob, _ := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin"))
+		for i := len(nvmGlob) - 1; i >= 0; i-- {
+			dirs = append(dirs, nvmGlob[i])
+		}
 		dirs = append(dirs,
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".npm-global", "bin"),
 			filepath.Join(home, ".antigravity", "bin"),
 			filepath.Join(home, ".claude", "local"),
+			filepath.Join(home, ".volta", "bin"),
+			filepath.Join(home, ".bun", "bin"),
+			filepath.Join(home, "Library", "pnpm"),
+			filepath.Join(home, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
+			filepath.Join(home, ".asdf", "shims"),
+			filepath.Join(home, ".local", "share", "mise", "shims"),
 			filepath.Join(home, "scoop", "shims"),
 		)
 	}
@@ -85,9 +96,34 @@ func extraSearchDirs() []string {
 			)
 		}
 	} else {
-		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+		dirs = append(dirs,
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			"/Applications/Antigravity.app/Contents/Resources/app/bin",
+		)
 	}
 	return dirs
+}
+
+func buildEnrichedPathEnv() string {
+	cur := os.Getenv("PATH")
+	seen := map[string]bool{}
+	var parts []string
+	for _, p := range filepath.SplitList(cur) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			parts = append(parts, p)
+		}
+	}
+	for _, d := range extraSearchDirs() {
+		if !seen[d] {
+			if st, err := os.Stat(d); err == nil && st.IsDir() {
+				seen[d] = true
+				parts = append(parts, d)
+			}
+		}
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
 }
 
 func FindSubscriptionBinary(subID, customPath string) string {
@@ -97,6 +133,11 @@ func FindSubscriptionBinary(subID, customPath string) string {
 	}
 	if strings.TrimSpace(customPath) != "" {
 		p := strings.Trim(strings.TrimSpace(customPath), `"`)
+		if strings.HasPrefix(p, "~/") {
+			if h, err := os.UserHomeDir(); err == nil && h != "" {
+				p = filepath.Join(h, p[2:])
+			}
+		}
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
@@ -130,7 +171,9 @@ func DetectLocalSubscriptions(cliPaths map[string]string) map[string]map[string]
 		ver := ""
 		if bin != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			b, _ := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+			cmd := exec.CommandContext(ctx, bin, "--version")
+			cmd.Env = filteredSubscriptionEnv(subID)
+			b, _ := cmd.CombinedOutput()
 			cancel()
 			lines := strings.Split(strings.TrimSpace(stripANSI(string(b))), "\n")
 			if len(lines) > 0 && lines[0] != "" {
@@ -168,12 +211,15 @@ func filteredSubscriptionEnv(subID string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		parts := strings.SplitN(kv, "=", 2)
-		if len(parts) == 2 && stripSet[strings.ToUpper(parts[0])] {
-			continue
+		if len(parts) == 2 {
+			upperKey := strings.ToUpper(parts[0])
+			if stripSet[upperKey] || upperKey == "PATH" {
+				continue
+			}
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "NO_COLOR=1", "TERM=dumb")
+	env = append(env, "PATH="+buildEnrichedPathEnv(), "NO_COLOR=1", "TERM=dumb")
 	return env
 }
 
