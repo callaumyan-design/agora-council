@@ -125,10 +125,20 @@ class AgoraStorage:
                     effective[pid] = os.environ[env_name].strip()
         return effective
 
+    def get_or_create_bridge_token(self) -> str:
+        tok = self._get_kv("bridge_token", "")
+        if not tok:
+            import secrets
+
+            tok = f"agb_{secrets.token_urlsafe(14)}"
+            self._set_kv("bridge_token", tok)
+        return tok
+
     def get_settings_raw(self) -> Dict[str, Any]:
         """Internal full settings dictionary."""
         return {
             "keys": self.get_raw_keys(),
+            "cli_paths": self._get_kv("cli_paths", {}) or {},
             "custom_base_url": self._get_kv(
                 "custom_base_url",
                 os.environ.get("CUSTOM_OPENAI_BASE_URL", ""),
@@ -145,15 +155,31 @@ class AgoraStorage:
             "arbiter_model": self._get_kv("arbiter_model", "auto"),
         }
 
-    def get_public_settings(self) -> Dict[str, Any]:
+    def get_public_settings(self, bridge_hub: Any = None) -> Dict[str, Any]:
         """Public settings safe for frontend (API keys masked, never plaintext)."""
+        from .local_cli import SUBSCRIPTION_SPECS, find_cli_binary
+
         raw = self.get_settings_raw()
         keys = raw["keys"]
+        cli_paths = raw["cli_paths"]
         provider_status: Dict[str, Dict[str, Any]] = {}
         any_live_provider = False
 
         for pid, meta in PROVIDER_CATALOG.items():
-            if pid == "ollama":
+            if pid in SUBSCRIPTION_SPECS:
+                local_bin = find_cli_binary(SUBSCRIPTION_SPECS[pid]["candidates"], cli_paths.get(pid, ""))
+                bridged = bool(bridge_hub and bridge_hub.has_capability(pid))
+                configured = bool(local_bin or bridged)
+                masked = (
+                    f"本机直连 ({Path(local_bin).name})"
+                    if local_bin
+                    else ("远程本机桥接已就绪" if bridged else "")
+                )
+            elif pid == "manual_relay":
+                # Manual relay is always available on demand when explicitly selected on a seat
+                configured = True
+                masked = "复制粘贴接力就绪"
+            elif pid == "ollama":
                 configured = raw["ollama_enabled"]
                 masked = raw["ollama_base_url"] if configured else ""
             elif pid == "custom":
@@ -165,21 +191,30 @@ class AgoraStorage:
                 has_key = bool(keys.get(pid))
                 configured = has_key
                 masked = mask_secret(keys.get(pid, ""))
-            if configured:
+
+            if configured and pid != "manual_relay":
                 any_live_provider = True
+
             provider_status[pid] = {
                 "configured": configured,
                 "masked_key": masked,
+                "protocol": meta.get("protocol", "openai"),
                 "name": meta["name"],
                 "badge": meta["badge"],
                 "recommended_models": meta["recommended_models"],
             }
 
+        # Check if default seats use manual_relay
+        uses_manual_relay = any(
+            (s.get("provider") == "manual_relay") for s in (raw.get("default_seats") or [])
+        )
+
         return {
             "providers": provider_status,
-            "any_live_provider": any_live_provider,
-            "effective_live_mode": bool(any_live_provider and not raw["force_demo_mode"]),
+            "any_live_provider": any_live_provider or uses_manual_relay,
+            "effective_live_mode": bool((any_live_provider or uses_manual_relay) and not raw["force_demo_mode"]),
             "force_demo_mode": raw["force_demo_mode"],
+            "cli_paths": cli_paths,
             "custom_base_url": raw["custom_base_url"],
             "custom_model_hint": raw["custom_model_hint"],
             "ollama_base_url": raw["ollama_base_url"],
@@ -189,7 +224,7 @@ class AgoraStorage:
             "arbiter_model": raw["arbiter_model"],
         }
 
-    def update_settings(self, update: Dict[str, Any]) -> Dict[str, Any]:
+    def update_settings(self, update: Dict[str, Any], bridge_hub: Any = None) -> Dict[str, Any]:
         stored_keys: Dict[str, str] = self._get_kv("provider_keys", {}) or {}
         disconnected: set[str] = set(self._get_kv("disconnected_providers", []) or [])
 
@@ -207,6 +242,18 @@ class AgoraStorage:
             self._set_kv("provider_keys", stored_keys)
             self._set_kv("disconnected_providers", sorted(disconnected))
 
+        if "cli_paths" in update and isinstance(update["cli_paths"], dict):
+            cur_paths: Dict[str, str] = self._get_kv("cli_paths", {}) or {}
+            for sid, pval in update["cli_paths"].items():
+                if pval is None:
+                    continue
+                c_path = str(pval).strip()
+                if c_path == "":
+                    cur_paths.pop(sid, None)
+                else:
+                    cur_paths[sid] = c_path
+            self._set_kv("cli_paths", cur_paths)
+
         for field in (
             "custom_base_url",
             "custom_model_hint",
@@ -220,7 +267,7 @@ class AgoraStorage:
             if field in update and update[field] is not None:
                 self._set_kv(field, update[field])
 
-        return self.get_public_settings()
+        return self.get_public_settings(bridge_hub=bridge_hub)
 
     # --- Sessions ---
 

@@ -7,6 +7,46 @@ from typing import Any, Dict, List
 ALIASES = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"]
 
 PROVIDER_CATALOG: Dict[str, Dict[str, Any]] = {
+    "chatgpt_sub": {
+        "id": "chatgpt_sub",
+        "name": "本机 ChatGPT Plus/Pro 订阅 (Codex CLI)",
+        "badge": "本机订阅 · 零API费",
+        "env_var": "",
+        "base_url": "",
+        "protocol": "subscription_cli",
+        "requires_key": False,
+        "recommended_models": ["default", "gpt-5", "o3"],
+    },
+    "claude_sub": {
+        "id": "claude_sub",
+        "name": "本机 Claude Pro/Max 订阅 (Claude Code CLI)",
+        "badge": "本机订阅 · 零API费",
+        "env_var": "",
+        "base_url": "",
+        "protocol": "subscription_cli",
+        "requires_key": False,
+        "recommended_models": ["default", "sonnet", "opus"],
+    },
+    "antigravity_sub": {
+        "id": "antigravity_sub",
+        "name": "本机 Antigravity / Google AI 订阅 (agy / gemini CLI)",
+        "badge": "本机订阅 · 零API费",
+        "env_var": "",
+        "base_url": "",
+        "protocol": "subscription_cli",
+        "requires_key": False,
+        "recommended_models": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    "manual_relay": {
+        "id": "manual_relay",
+        "name": "桌面/网页订阅客户端接力 (免安装 CLI · 复制粘贴协同)",
+        "badge": "网页/App 订阅接力",
+        "env_var": "",
+        "base_url": "",
+        "protocol": "manual_relay",
+        "requires_key": False,
+        "recommended_models": ["ChatGPT Plus/Pro 窗口", "Claude Pro/Max 窗口", "Antigravity 对话窗口"],
+    },
     "openrouter": {
         "id": "openrouter",
         "name": "OpenRouter (单 Key 通行全球模型)",
@@ -268,7 +308,94 @@ def get_default_seats() -> List[Dict[str, Any]]:
     ]
 
 
+SUBSCRIPTION_TRIO_SEATS: List[Dict[str, Any]] = [
+    {
+        "seat_id": "seat_1",
+        "display_name": "ChatGPT 订阅 (Codex)",
+        "provider": "chatgpt_sub",
+        "model": "default",
+        "stance_id": "first_principles",
+        "stance_name": COGNITIVE_STANCES["first_principles"]["name"],
+        "stance_prompt": COGNITIVE_STANCES["first_principles"]["prompt"],
+        "temperature": 0.6,
+    },
+    {
+        "seat_id": "seat_2",
+        "display_name": "Claude 订阅 (Claude Code)",
+        "provider": "claude_sub",
+        "model": "default",
+        "stance_id": "devils_advocate",
+        "stance_name": COGNITIVE_STANCES["devils_advocate"]["name"],
+        "stance_prompt": COGNITIVE_STANCES["devils_advocate"]["prompt"],
+        "temperature": 0.65,
+    },
+    {
+        "seat_id": "seat_3",
+        "display_name": "Antigravity 订阅 (agy)",
+        "provider": "antigravity_sub",
+        "model": "default",
+        "stance_id": "long_term_strategist",
+        "stance_name": COGNITIVE_STANCES["long_term_strategist"]["name"],
+        "stance_prompt": COGNITIVE_STANCES["long_term_strategist"]["prompt"],
+        "temperature": 0.6,
+    },
+    {
+        "seat_id": "seat_4",
+        "display_name": "Antigravity 实操席",
+        "provider": "antigravity_sub",
+        "model": "default",
+        "stance_id": "pragmatic_operator",
+        "stance_name": COGNITIVE_STANCES["pragmatic_operator"]["name"],
+        "stance_prompt": COGNITIVE_STANCES["pragmatic_operator"]["prompt"],
+        "temperature": 0.55,
+    },
+]
+
+
 COUNCIL_LINEUP_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "id": "local_subscription_trio",
+        "name": "本机三大订阅联席 (ChatGPT 订阅 + Claude 订阅 + Antigravity 订阅)",
+        "description": "零 API 扣费：直接调用本机已登录的 Codex CLI、Claude Code CLI 与 Antigravity (agy/gemini) CLI 展开多轮激辩（支持本机直跑或远程桥接）。",
+        "seats": SUBSCRIPTION_TRIO_SEATS,
+    },
+    {
+        "id": "manual_desktop_relay",
+        "name": "网页/桌面订阅免 CLI 接力 (ChatGPT + Claude + Antigravity 窗口协同)",
+        "description": "无需安装任何命令行或配置密钥：自动生成每轮匿名质询提示词，一键复制到你电脑打开的 ChatGPT / Claude / Antigravity 窗口并粘贴回传。",
+        "seats": [
+            {
+                "seat_id": "seat_1",
+                "display_name": "ChatGPT 桌面/网页版",
+                "provider": "manual_relay",
+                "model": "ChatGPT Plus/Pro 窗口",
+                "stance_id": "first_principles",
+                "stance_name": COGNITIVE_STANCES["first_principles"]["name"],
+                "stance_prompt": COGNITIVE_STANCES["first_principles"]["prompt"],
+                "temperature": 0.6,
+            },
+            {
+                "seat_id": "seat_2",
+                "display_name": "Claude 桌面/网页版",
+                "provider": "manual_relay",
+                "model": "Claude Pro/Max 窗口",
+                "stance_id": "devils_advocate",
+                "stance_name": COGNITIVE_STANCES["devils_advocate"]["name"],
+                "stance_prompt": COGNITIVE_STANCES["devils_advocate"]["prompt"],
+                "temperature": 0.65,
+            },
+            {
+                "seat_id": "seat_3",
+                "display_name": "Google Antigravity 窗口",
+                "provider": "manual_relay",
+                "model": "Antigravity 对话窗口",
+                "stance_id": "long_term_strategist",
+                "stance_name": COGNITIVE_STANCES["long_term_strategist"]["name"],
+                "stance_prompt": COGNITIVE_STANCES["long_term_strategist"]["prompt"],
+                "temperature": 0.6,
+            },
+        ],
+    },
     {
         "id": "global_flagship",
         "name": "全球四大旗舰联席 (GPT + Claude + Gemini + DeepSeek)",

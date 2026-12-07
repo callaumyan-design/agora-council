@@ -24,6 +24,31 @@ export async function saveSettings(payload) {
   return res.json();
 }
 
+export async function fetchSubscriptionStatus() {
+  const res = await fetch("/api/subscription/status");
+  if (!res.ok) throw new Error("无法读取本机订阅状态");
+  return res.json();
+}
+
+export async function testSubscriptionCli(payload) {
+  const res = await fetch("/api/subscription/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function submitManualRelay(relayId, payload) {
+  const res = await fetch(`/api/relay/${encodeURIComponent(relayId)}/submit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("提交接力回复失败");
+  return res.json();
+}
+
 export async function testProvider(payload) {
   const res = await fetch("/api/providers/test", {
     method: "POST",

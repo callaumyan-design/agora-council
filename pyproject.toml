@@ -21,6 +21,7 @@ dev = [
 
 [project.scripts]
 agora = "agora.cli:main"
+agora-mcp = "agora.mcp_server:main"
 
 [build-system]
 requires = ["hatchling"]

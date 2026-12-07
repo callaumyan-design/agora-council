@@ -1,24 +1,33 @@
-"""FastAPI application serving Agora Council REST API, SSE deliberation streams, and Web Studio."""
+"""FastAPI application serving Agora Council REST API, Subscription CLI/Bridge/Relay endpoints, and Web Studio."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import zipfile
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .bridge_hub import LocalBridgeHub, ManualRelayBroker
 from .engine import run_deliberation_stream
+from .local_cli import detect_local_subscription_clis, run_subscription_cli
 from .models import (
+    BridgeChunkRequest,
+    BridgeCompleteRequest,
+    BridgeHeartbeatRequest,
     DeliberationRequest,
     FollowUpRequest,
     ProviderKeyUpdate,
     ProviderTestRequest,
+    RelaySubmitRequest,
+    SubscriptionTestRequest,
 )
 from .presets import (
     COGNITIVE_STANCES,
@@ -28,14 +37,53 @@ from .presets import (
 from .providers import test_provider_connection
 from .storage import AgoraStorage, export_session_markdown
 
-STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = ROOT_DIR / "static"
+BRIDGE_SCRIPT_PATH = ROOT_DIR / "bridge" / "agora_local_bridge.py"
+
+
+def _build_portable_zip_bytes() -> bytes:
+    """Package clean project source into a portable .zip for 1-click local Windows/macOS/Linux deployment."""
+    buf = io.BytesIO()
+    include_files = [
+        "pyproject.toml",
+        "README.md",
+        ".env.example",
+        "Dockerfile",
+        "start.sh",
+        "start_mac.command",
+        "start.bat",
+    ]
+    include_dirs = ["agora", "static", "bridge", "tests"]
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel_name in include_files:
+            fp = ROOT_DIR / rel_name
+            if fp.exists():
+                info = zipfile.ZipInfo(f"agora-council/{rel_name}")
+                info.external_attr = (0o755 if rel_name.endswith((".sh", ".command")) else 0o644) << 16
+                zf.writestr(info, fp.read_bytes())
+
+        for dname in include_dirs:
+            dpath = ROOT_DIR / dname
+            if not dpath.exists():
+                continue
+            for fp in sorted(dpath.rglob("*")):
+                if fp.is_dir() or "__pycache__" in fp.parts or fp.suffix in (".pyc", ".pyo"):
+                    continue
+                rel = fp.relative_to(ROOT_DIR).as_posix()
+                info = zipfile.ZipInfo(f"agora-council/{rel}")
+                info.external_attr = (0o755 if rel.endswith(".py") and "bridge" in rel else 0o644) << 16
+                zf.writestr(info, fp.read_bytes())
+
+    return buf.getvalue()
 
 
 def create_app(db_path: Optional[Path] = None) -> FastAPI:
     app = FastAPI(
         title="枢机 · Agora Council API",
         version=__version__,
-        description="主流多模型协同思辨、匿名交叉质询、多轮博弈与最优决策系统",
+        description="主流多模型协同思辨系统 — 同时支持本机 ChatGPT/Claude/Antigravity 订阅与云端 API",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -45,16 +93,22 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     )
 
     storage = AgoraStorage(db_path=db_path)
+    bridge_hub = LocalBridgeHub(pairing_token=storage.get_or_create_bridge_token())
+    relay_broker = ManualRelayBroker()
+
     app.state.storage = storage
+    app.state.bridge_hub = bridge_hub
+    app.state.relay_broker = relay_broker
 
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:
-        pub = storage.get_public_settings()
+        pub = storage.get_public_settings(bridge_hub=bridge_hub)
         return {
             "status": "ok",
             "version": __version__,
             "effective_live_mode": pub["effective_live_mode"],
             "any_live_provider": pub["any_live_provider"],
+            "active_bridge_workers": len(bridge_hub.get_active_workers()),
         }
 
     @app.get("/api/catalog")
@@ -67,15 +121,171 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
 
     @app.get("/api/settings")
     async def get_settings() -> Dict[str, Any]:
-        return storage.get_public_settings()
+        return storage.get_public_settings(bridge_hub=bridge_hub)
 
     @app.put("/api/settings")
     async def update_settings(payload: ProviderKeyUpdate) -> Dict[str, Any]:
         dump = payload.model_dump(exclude_none=True)
-        return storage.update_settings(dump)
+        return storage.update_settings(dump, bridge_hub=bridge_hub)
+
+    # --- Local Subscription CLI, Bridge & MCP Endpoints ---
+
+    @app.get("/api/subscription/status")
+    async def subscription_status() -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        local_clis = await detect_local_subscription_clis(raw.get("cli_paths"))
+        workers = bridge_hub.get_active_workers()
+
+        # Merge remote bridge worker status into subscription view
+        for sub_id, info in local_clis.items():
+            bridged_by = [
+                w["hostname"]
+                for w in workers
+                if isinstance((w.get("capabilities") or {}).get(sub_id), dict)
+                and w["capabilities"][sub_id].get("installed")
+            ]
+            info["bridged"] = bool(bridged_by)
+            info["bridged_hosts"] = bridged_by
+
+        project_dir_str = str(ROOT_DIR)
+        mcp_antigravity = {
+            "mcpServers": {
+                "agora-council": {
+                    "command": "uv",
+                    "args": ["--directory", project_dir_str, "run", "agora-mcp"],
+                }
+            }
+        }
+        return {
+            "subscriptions": local_clis,
+            "bridge": {
+                "pairing_token": bridge_hub.pairing_token,
+                "active_workers": workers,
+            },
+            "mcp_configs": {
+                "antigravity_and_claude": mcp_antigravity,
+                "antigravity_config_path": "~/.gemini/config/mcp_config.json",
+                "claude_cli_cmd": f"claude mcp add agora-council -- uv --directory {project_dir_str} run agora-mcp",
+            },
+        }
+
+    @app.post("/api/subscription/test")
+    async def test_subscription(req: SubscriptionTestRequest) -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        custom_bin = (req.binary_path or "").strip() or (raw.get("cli_paths") or {}).get(req.sub_id, "")
+        eff_model = req.model or "default"
+
+        # Prefer local CLI if installed; else try connected remote laptop bridge
+        local_clis = await detect_local_subscription_clis({req.sub_id: custom_bin})
+        if local_clis.get(req.sub_id, {}).get("installed"):
+            content, latency_ms, err = await run_subscription_cli(
+                sub_id=req.sub_id,
+                model=eff_model,
+                system_prompt="",
+                user_prompt="请仅回复 OK 两个字母。",
+                custom_binary_path=custom_bin,
+                timeout_sec=35.0,
+            )
+            source = "本机直调"
+        elif bridge_hub.has_capability(req.sub_id):
+            content, latency_ms, err = await bridge_hub.dispatch_to_bridge(
+                sub_id=req.sub_id,
+                model=eff_model,
+                system_prompt="",
+                user_prompt="请仅回复 OK 两个字母。",
+                timeout_sec=40.0,
+            )
+            source = "远程桥接"
+        else:
+            return {
+                "ok": False,
+                "message": f"未在当前环境或桥接节点检测到 {req.sub_id}。若程序部署在云端，请下载本机包在本地电脑运行，或运行桥接脚本连接本机订阅。",
+            }
+
+        if err:
+            return {"ok": False, "message": err, "latency_ms": latency_ms}
+        return {
+            "ok": True,
+            "message": f"{source}验证成功 ({latency_ms}ms): {content[:40]}",
+            "latency_ms": latency_ms,
+        }
+
+    @app.post("/api/relay/{relay_id}/submit")
+    async def submit_manual_relay(relay_id: str, req: RelaySubmitRequest) -> Dict[str, Any]:
+        ok = relay_broker.submit_relay(
+            relay_id=relay_id,
+            content=req.content,
+            use_demo_fallback=req.use_demo_fallback,
+        )
+        if not ok:
+            raise HTTPException(status_code=404, detail="该手动接力请求已完成或不存在")
+        return {"ok": True, "relay_id": relay_id}
+
+    def _require_bridge_auth(token_header: Optional[str]) -> None:
+        if not token_header or not bridge_hub.verify_token(token_header):
+            raise HTTPException(status_code=401, detail="无效的桥接配对码 (Invalid X-Bridge-Token)")
+
+    @app.get("/api/bridge/script")
+    async def download_bridge_script() -> PlainTextResponse:
+        if not BRIDGE_SCRIPT_PATH.exists():
+            raise HTTPException(status_code=404, detail="桥接脚本不存在")
+        headers = {"Content-Disposition": 'attachment; filename="agora_local_bridge.py"'}
+        return PlainTextResponse(
+            content=BRIDGE_SCRIPT_PATH.read_text(encoding="utf-8"),
+            media_type="text/x-python; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.post("/api/bridge/heartbeat")
+    async def bridge_heartbeat(
+        payload: BridgeHeartbeatRequest,
+        x_bridge_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _require_bridge_auth(x_bridge_token)
+        bridge_hub.register_heartbeat(payload.worker_id, payload.hostname, payload.capabilities)
+        return {"ok": True}
+
+    @app.get("/api/bridge/poll")
+    async def bridge_poll(x_bridge_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+        _require_bridge_auth(x_bridge_token)
+        task = await bridge_hub.poll_next_task(timeout_sec=20.0)
+        return {"task": task}
+
+    @app.post("/api/bridge/chunk")
+    async def bridge_chunk(
+        payload: BridgeChunkRequest,
+        x_bridge_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _require_bridge_auth(x_bridge_token)
+        await bridge_hub.push_chunk(payload.task_id, payload.delta)
+        return {"ok": True}
+
+    @app.post("/api/bridge/complete")
+    async def bridge_complete(
+        payload: BridgeCompleteRequest,
+        x_bridge_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _require_bridge_auth(x_bridge_token)
+        bridge_hub.complete_task(payload.task_id, payload.content, payload.error)
+        return {"ok": True}
+
+    @app.get("/api/download/portable.zip")
+    async def download_portable_zip() -> Response:
+        zip_bytes = _build_portable_zip_bytes()
+        headers = {"Content-Disposition": 'attachment; filename="agora-council-local.zip"'}
+        return Response(content=zip_bytes, media_type="application/zip", headers=headers)
+
+    # --- Cloud/Local HTTP API Test & Session Endpoints ---
 
     @app.post("/api/providers/test")
     async def test_provider(req: ProviderTestRequest) -> Dict[str, Any]:
+        if req.provider in ("chatgpt_sub", "claude_sub", "antigravity_sub"):
+            return await test_subscription(
+                SubscriptionTestRequest(sub_id=req.provider, model=req.model)  # type: ignore[arg-type]
+            )
+        if req.provider == "manual_relay":
+            return {"ok": True, "message": "桌面/网页客户端复制粘贴接力模式无需网络预检，随时可用。"}
+
         raw = storage.get_settings_raw()
         eff_key = (req.api_key or "").strip() or raw["keys"].get(req.provider, "")
         eff_url = req.base_url
@@ -115,9 +325,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         if not sess:
             raise HTTPException(status_code=404, detail="决策会话不存在")
         md = export_session_markdown(sess)
-        headers = {
-            "Content-Disposition": f'attachment; filename="{session_id}_dossier.md"'
-        }
+        headers = {"Content-Disposition": f'attachment; filename="{session_id}_dossier.md"'}
         return PlainTextResponse(content=md, media_type="text/markdown; charset=utf-8", headers=headers)
 
     @app.get("/api/sessions/{session_id}/export.json")
@@ -126,9 +334,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         if not sess:
             raise HTTPException(status_code=404, detail="决策会话不存在")
         raw_bytes = json.dumps(sess, ensure_ascii=False, indent=2).encode("utf-8")
-        headers = {
-            "Content-Disposition": f'attachment; filename="{session_id}_audit.json"'
-        }
+        headers = {"Content-Disposition": f'attachment; filename="{session_id}_audit.json"'}
         return Response(content=raw_bytes, media_type="application/json; charset=utf-8", headers=headers)
 
     async def _sse_wrap(gen: AsyncGenerator[Dict[str, Any], None]) -> AsyncGenerator[str, None]:
@@ -143,15 +349,17 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     @app.post("/api/deliberate/stream")
     async def deliberate_stream(req: DeliberationRequest) -> StreamingResponse:
         prior = storage.get_session(req.parent_session_id) if req.parent_session_id else None
-        gen = run_deliberation_stream(req=req, storage=storage, prior_session=prior)
+        gen = run_deliberation_stream(
+            req=req,
+            storage=storage,
+            prior_session=prior,
+            bridge_hub=bridge_hub,
+            relay_broker=relay_broker,
+        )
         return StreamingResponse(
             _sse_wrap(gen),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
 
     @app.post("/api/sessions/{session_id}/followup/stream")
@@ -167,15 +375,17 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             seats=prior.get("seats"),
             parent_session_id=session_id,
         )
-        gen = run_deliberation_stream(req=delib_req, storage=storage, prior_session=prior)
+        gen = run_deliberation_stream(
+            req=delib_req,
+            storage=storage,
+            prior_session=prior,
+            bridge_hub=bridge_hub,
+            relay_broker=relay_broker,
+        )
         return StreamingResponse(
             _sse_wrap(gen),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
 
     if STATIC_DIR.exists():

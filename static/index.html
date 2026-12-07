@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>枢机 · Agora Council — 多模型协同思辨与最优决策系统</title>
+  <title>枢机 · Agora Council — 多模型协同思辨与最优决策系统（支持本机订阅 + API）</title>
   <meta
     name="description"
-    content="汇聚主流大模型开展独立盲评立论、匿名交叉质询、多轮红蓝交锋与博达计数表决，为关键战略、架构与判断问题锻造共同最优解。"
+    content="汇聚本机 ChatGPT Plus/Pro、Claude Pro/Max、Google Antigravity 订阅与主流大模型 API，开展独立盲评立论、匿名交叉质询、多轮红蓝交锋与博达计数表决，锻造共同最优解。"
   />
   <link
     rel="icon"
@@ -23,7 +23,7 @@
           <div class="brand-seal" aria-hidden="true">枢</div>
           <div>
             <div class="brand-title">枢机 · Agora</div>
-            <div class="brand-sub">多模型协同思辨院</div>
+            <div class="brand-sub">订阅 + API 多模型思辨院</div>
           </div>
         </div>
       </div>
@@ -38,7 +38,7 @@
 
       <div class="rail-footer">
         <button id="btn-open-settings" type="button" class="rail-action-btn">
-          <span>模型与密钥</span>
+          <span>订阅与模型</span>
         </button>
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
@@ -53,15 +53,20 @@
           <button id="btn-mobile-rail" type="button" class="mobile-rail-toggle" aria-label="展开历史侧栏">
             档案
           </button>
-          <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击配置模型 API 密钥或切换沙盒">
+          <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击接入本机 GPT/Claude/Antigravity 订阅或 API 密钥">
             <span id="engine-status-dot" class="status-dot"></span>
-            <span id="engine-status-text">正在检测模型网关…</span>
+            <span id="engine-status-text">正在检测本机订阅与模型网关…</span>
           </button>
         </div>
 
-        <div id="topbar-export-actions" class="topbar-actions" hidden>
-          <a id="link-export-md" class="btn-secondary" href="#" download>导出决策白皮书 (.md)</a>
-          <a id="link-export-json" class="btn-secondary" href="#" download>导出审计包 (.json)</a>
+        <div class="topbar-actions">
+          <a id="link-download-local-zip" class="btn-secondary" href="/api/download/portable.zip" download title="下载完整项目到你本地电脑，双击即可直接调用本机 GPT/Claude/Antigravity 订阅">
+            ⬇ 下载本机运行包 (.zip)
+          </a>
+          <div id="topbar-export-actions" class="topbar-actions" hidden>
+            <a id="link-export-md" class="btn-secondary" href="#" download>导出决策白皮书 (.md)</a>
+            <a id="link-export-json" class="btn-secondary" href="#" download>导出审计包 (.json)</a>
+          </div>
         </div>
       </header>
 
@@ -71,7 +76,7 @@
           <div class="editorial-header">
             <h1 id="main-heading">让主流 AI 思想碰撞，锻造重大决策的共同最优解</h1>
             <p class="editorial-lead">
-              摒弃单模型盲区与顺从偏见：通过「隔离盲评立论 → 匿名四维质询 → 多轮交锋修正 → Borda 共识计票 → 首席枢机裁决」五阶协议，让异构大模型围绕你的关键判断展开真正博弈。
+              支持直接调动你<strong>本机电脑的 ChatGPT / Claude / Antigravity 会员订阅</strong>与国内外主流 API 混合编队：通过「隔离盲评立论 → 匿名四维质询 → 多轮交锋修正 → Borda 共识计票 → 首席枢机裁决」五阶协议，为关键判断得出最优解。
             </p>
           </div>
 
@@ -149,6 +154,14 @@
                 >
                   定制席位与角色
                 </button>
+                <button
+                  id="btn-open-sub-guide"
+                  type="button"
+                  class="btn-secondary"
+                  style="padding: 3px 9px; font-size: 12px;"
+                >
+                  接入本机订阅
+                </button>
               </div>
               <div id="lineup-templates-bar" class="roster-template-bar"></div>
             </div>
@@ -172,6 +185,9 @@
 
           <!-- 5-Phase Live Stepper -->
           <div id="phase-stepper" class="phase-stepper"></div>
+
+          <!-- Interactive Manual Desktop/Web Subscription Relay Queue -->
+          <div id="manual-relay-zone" class="stack-col" hidden></div>
 
           <!-- Executive Optimal Decision Dossier (Top Priority Output) -->
           <article id="dossier-container" class="dossier-card" hidden>
@@ -251,33 +267,89 @@
     </div>
   </div>
 
-  <!-- Settings & Seat Customization Modal -->
+  <!-- Settings, Local Subscription & Seat Customization Modal -->
   <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2 id="settings-modal-title">模型网关密钥与议事席位配置</h2>
+        <h2 id="settings-modal-title">本机订阅 (GPT / Claude / Antigravity) 与 API 接入</h2>
         <button id="btn-close-settings" type="button" class="btn-secondary">关闭</button>
       </div>
 
       <div class="inspector-tabs" style="padding: 0 24px; margin-bottom: 0;">
-        <button type="button" id="modal-tab-keys" class="inspector-tab active" data-mtab="keys">
-          主流大模型 API 接入
+        <button type="button" id="modal-tab-subs" class="inspector-tab active" data-mtab="subs">
+          本机订阅免 API 费接入
+        </button>
+        <button type="button" id="modal-tab-keys" class="inspector-tab" data-mtab="keys">
+          云端 / 本地 API 密钥
         </button>
         <button type="button" id="modal-tab-seats" class="inspector-tab" data-mtab="seats">
-          议事席位与认知透镜编排
+          议事席位混合编排
         </button>
       </div>
 
       <div class="modal-body">
-        <!-- Modal Pane 1: Provider Keys -->
-        <div id="modal-pane-keys" class="stack-col">
+        <!-- Modal Pane 0: Local Computer Subscriptions -->
+        <div id="modal-pane-subs" class="stack-col">
+          <div class="callout-strip stack-col" style="gap: 8px;">
+            <div>
+              <strong>四种官方合规方式调用你本机电脑的 ChatGPT / Claude / Antigravity 订阅（零 API 扣费）：</strong>
+            </div>
+            <div style="font-size: 12.5px; line-height: 1.6;">
+              1. <strong>推荐 · 本机直跑自动识别</strong>：点击 <a href="/api/download/portable.zip" download style="color:var(--accent-primary);font-weight:600;">下载本机完整运行包 (.zip)</a> 到你自己的电脑，双击 <code>start.bat</code> (Windows) 或 <code>start_mac.command</code> / <code>./start.sh</code> (Mac/Linux)，自动直调你本机登录的 <code>codex</code>、<code>claude</code> 与 <code>agy</code>。<br />
+              2. <strong>远程单文件桥接</strong>：若服务端运行在云端/容器，在你本地电脑下载并运行下方桥接脚本，即可把本机三大订阅实时桥接至当前页面。<br />
+              3. <strong>免安装 CLI · 网页/桌面窗口接力</strong>：直接点击下方「启用桌面/网页窗口接力阵容」，在每阶段一键复制提示词到你打开的 ChatGPT / Claude / Antigravity 窗口并粘贴回传。<br />
+              4. <strong>MCP 原生驻场</strong>：将本系统的 <code>agora-mcp</code> 挂载至你本地 Antigravity (<code>~/.gemini/config/mcp_config.json</code>) 或 Claude Desktop。
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px;">
+              <button id="btn-apply-sub-trio" type="button" class="btn-primary" style="padding: 6px 13px; font-size: 12.5px;">
+                设为本机三大 CLI 订阅阵容
+              </button>
+              <button id="btn-apply-manual-relay" type="button" class="btn-secondary">
+                设为网页/桌面窗口粘贴接力阵容
+              </button>
+              <button id="btn-rescan-subs" type="button" class="btn-secondary">
+                重新扫描本机订阅环境
+              </button>
+            </div>
+          </div>
+
+          <div id="subscription-cards-list" class="stack-col" style="gap: 10px;"></div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <strong>跨网桥接器（将你本地笔记本订阅接入远程议事厅）</strong>
+              <span id="bridge-workers-badge" class="sub-status-tag">当前无远程桥接节点</span>
+            </div>
+            <div style="font-size: 12.5px; color: var(--ink-secondary);">
+              第一步：<a href="/api/bridge/script" download style="color:var(--accent-primary);font-weight:600;">下载零依赖单文件脚本 agora_local_bridge.py</a> 到你自己的电脑；第二步：在你电脑终端运行：
+            </div>
+            <div class="code-cmd-bar">
+              <code id="bridge-cmd-text">python3 agora_local_bridge.py --server http://127.0.0.1:8000 --token ...</code>
+              <button id="btn-copy-bridge-cmd" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制命令</button>
+            </div>
+          </div>
+
+          <div class="sub-card">
+            <div class="sub-card-head">
+              <strong>Antigravity IDE / Claude Desktop MCP 协议接入配置</strong>
+              <button id="btn-copy-mcp-json" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制 MCP JSON</button>
+            </div>
+            <div style="font-size: 12px; color: var(--ink-muted);">
+              在本地电脑解压项目后，将以下内容加入 Antigravity 的 <code>~/.gemini/config/mcp_config.json</code> 或 Claude Desktop 配置（将路径替换为你本机解压路径）：
+            </div>
+            <pre id="mcp-json-preview" style="margin:0;padding:10px;background:var(--bg-subtle);border-radius:6px;font-size:11.5px;overflow-x:auto;font-family:var(--font-mono);"></pre>
+          </div>
+        </div>
+
+        <!-- Modal Pane 1: Provider API Keys -->
+        <div id="modal-pane-keys" class="stack-col" hidden>
           <div class="callout-strip">
-            <strong>智能单钥兼容说明：</strong>你既可以分别填入多家官方密钥，也可以<strong>仅填入 1 个聚合密钥</strong>（如 OpenRouter 或硅基流动 SiliconFlow，甚至任意单一厂商 Key），系统会自动将全部席位智能路由至可用网关并保持异构认知对抗。未填任何密钥时默认启用<strong>内置高仿真推演沙盒</strong>。
+            <strong>订阅 + API 混合智能路由：</strong>你可以将本机订阅席位与任意 API 席位（如 DeepSeek、通义千问、OpenRouter 或本地 Ollama）自由混编。未配置任何订阅或 API 时默认启用<strong>内置高仿真推演沙盒</strong>。
           </div>
 
           <label style="display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer;">
             <input id="chk-force-demo" type="checkbox" />
-            <span>强制使用内置高仿真推演沙盒（即使已配置 API Key 也离线零成本演示）</span>
+            <span>强制使用内置高仿真推演沙盒（离线零成本秒级演示）</span>
           </label>
 
           <div id="providers-config-list" class="stack-col" style="gap: 8px;"></div>
@@ -290,7 +362,7 @@
                 <input id="input-custom-url" type="text" class="provider-input" placeholder="https://your-gateway.com/v1" />
               </div>
               <div>
-                <label style="font-size: 12px; color: var(--ink-muted);">Ollama 地址（勾选下方启用本地模型）</label>
+                <label style="font-size: 12px; color: var(--ink-muted);">Ollama 地址（勾选下方启用本地开源模型）</label>
                 <div style="display: flex; gap: 6px; align-items: center;">
                   <input id="chk-ollama-enabled" type="checkbox" title="启用本地 Ollama" />
                   <input id="input-ollama-url" type="text" class="provider-input" value="http://localhost:11434/v1" />
@@ -303,15 +375,15 @@
         <!-- Modal Pane 2: Seats Editor -->
         <div id="modal-pane-seats" class="stack-col" hidden>
           <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-            <span style="font-size: 13px; color: var(--ink-secondary);">支持配置 2 至 6 个并发思辨席位，并为每个模型赋予不同认知透镜以打破同质化：</span>
+            <span style="font-size: 13px; color: var(--ink-secondary);">支持 2–6 席自由混编（例如：席位1 用本机 ChatGPT 订阅 + 席位2 用本机 Claude 订阅 + 席位3 用 Antigravity 订阅 + 席位4 用 DeepSeek API）：</span>
             <button id="btn-add-seat" type="button" class="btn-secondary">＋ 新增席位</button>
           </div>
-          <div id="seat-editor-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+          <div id="seat-editor-list" class="stack-col" style="gap: 8px;"></div>
         </div>
       </div>
 
       <div class="modal-footer">
-        <span id="settings-save-feedback" style="font-size: 12.5px; color: var(--ink-secondary);">密钥仅加密/脱敏保存在本地 SQLite，绝不外传。</span>
+        <span id="settings-save-feedback" style="font-size: 12.5px; color: var(--ink-secondary);">所有配置与路径保存在本地 SQLite，不提取任何账号隐私凭证。</span>
         <button id="btn-save-settings" type="button" class="btn-primary" style="padding: 8px 18px;">
           保存配置
         </button>

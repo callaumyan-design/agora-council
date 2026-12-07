@@ -1,5 +1,5 @@
 /**
- * Main interactive controller for 枢机 · Agora Council Web Studio.
+ * Main interactive controller for 枢机 · Agora Council Web Studio (Local Subscription + API Hybrid Edition).
  */
 
 import {
@@ -7,10 +7,13 @@ import {
   fetchSessionById,
   fetchSessions,
   fetchSettings,
+  fetchSubscriptionStatus,
   removeSession,
   saveSettings,
   streamSSEPost,
+  submitManualRelay,
   testProvider,
+  testSubscriptionCli,
 } from "./api.js";
 import { SAMPLE_SCENARIOS } from "./presets_data.js";
 import {
@@ -23,6 +26,7 @@ import {
 const state = {
   catalog: { providers: {}, stances: {}, templates: [] },
   settings: null,
+  subStatus: null,
   activeSeats: [],
   selectedMode: "deep_debate",
   selectedRounds: 2,
@@ -53,7 +57,29 @@ const MODE_NAMES = {
   red_blue: "红蓝军极限施压",
 };
 
+const SUB_PROVIDER_IDS = new Set(["chatgpt_sub", "claude_sub", "antigravity_sub", "manual_relay"]);
+
 const el = (id) => document.getElementById(id);
+
+async function copyTextSafe(text, btnNode, doneLabel = "已复制 ✓") {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  if (btnNode) {
+    const prev = btnNode.textContent;
+    btnNode.textContent = doneLabel;
+    setTimeout(() => {
+      btnNode.textContent = prev;
+    }, 1500);
+  }
+}
 
 async function init() {
   initTheme();
@@ -61,13 +87,15 @@ async function init() {
   renderSampleScenarios();
 
   try {
-    const [catalog, settings, sessData] = await Promise.all([
+    const [catalog, settings, sessData, subStatus] = await Promise.all([
       fetchCatalog(),
       fetchSettings(),
       fetchSessions(),
+      fetchSubscriptionStatus(),
     ]);
     state.catalog = catalog;
     state.settings = settings;
+    state.subStatus = subStatus;
     state.activeSeats = structuredClone(settings.default_seats || []);
     state.sessionsList = sessData.sessions || [];
 
@@ -116,7 +144,6 @@ function bindStaticEvents() {
     renderSessionList();
   });
 
-  // Protocol pills
   document.querySelectorAll(".protocol-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".protocol-pill").forEach((b) => b.classList.remove("active"));
@@ -131,14 +158,14 @@ function bindStaticEvents() {
     state.selectedRounds = Number(e.target.value) || 2;
   });
 
-  // Inspector tabs
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchInspectorTab(btn.dataset.tab));
   });
 
-  // Settings Modal open/close/tabs
-  el("btn-open-settings").addEventListener("click", () => openSettingsModal("keys"));
-  el("btn-engine-pill").addEventListener("click", () => openSettingsModal("keys"));
+  // Settings & Subscription Modal
+  el("btn-open-settings").addEventListener("click", () => openSettingsModal("subs"));
+  el("btn-engine-pill").addEventListener("click", () => openSettingsModal("subs"));
+  el("btn-open-sub-guide").addEventListener("click", () => openSettingsModal("subs"));
   el("btn-customize-seats").addEventListener("click", () => openSettingsModal("seats"));
   el("btn-close-settings").addEventListener("click", closeSettingsModal);
   el("settings-modal").addEventListener("click", (e) => {
@@ -149,6 +176,59 @@ function bindStaticEvents() {
     btn.addEventListener("click", () => switchModalTab(btn.dataset.mtab));
   });
 
+  el("btn-rescan-subs").addEventListener("click", async () => {
+    const btn = el("btn-rescan-subs");
+    btn.textContent = "扫描中…";
+    btn.disabled = true;
+    try {
+      const [subStatus, settings] = await Promise.all([
+        fetchSubscriptionStatus(),
+        fetchSettings(),
+      ]);
+      state.subStatus = subStatus;
+      state.settings = settings;
+      renderSubscriptionPane();
+      updateEngineStatusPill();
+      el("settings-save-feedback").textContent = "✓ 已完成本机 CLI 与远程桥接节点扫描";
+    } finally {
+      btn.textContent = "重新扫描本机订阅环境";
+      btn.disabled = false;
+    }
+  });
+
+  el("btn-apply-sub-trio").addEventListener("click", async () => {
+    const tpl = (state.catalog.templates || []).find((t) => t.id === "local_subscription_trio");
+    if (tpl) {
+      state.activeSeats = structuredClone(tpl.seats);
+      state.settings = await saveSettings({ default_seats: state.activeSeats, force_demo_mode: false });
+      renderActiveSeatsStrip();
+      renderSeatEditorRows();
+      updateEngineStatusPill();
+      el("settings-save-feedback").textContent = "✓ 已切换为本机三大订阅联席（ChatGPT + Claude + Antigravity）";
+    }
+  });
+
+  el("btn-apply-manual-relay").addEventListener("click", async () => {
+    const tpl = (state.catalog.templates || []).find((t) => t.id === "manual_desktop_relay");
+    if (tpl) {
+      state.activeSeats = structuredClone(tpl.seats);
+      state.settings = await saveSettings({ default_seats: state.activeSeats, force_demo_mode: false });
+      renderActiveSeatsStrip();
+      renderSeatEditorRows();
+      updateEngineStatusPill();
+      el("settings-save-feedback").textContent = "✓ 已切换为网页/桌面客户端免 CLI 复制粘贴接力席";
+      setTimeout(() => closeSettingsModal(), 450);
+    }
+  });
+
+  el("btn-copy-bridge-cmd").addEventListener("click", (e) => {
+    copyTextSafe(el("bridge-cmd-text").textContent, e.currentTarget);
+  });
+
+  el("btn-copy-mcp-json").addEventListener("click", (e) => {
+    copyTextSafe(el("mcp-json-preview").textContent, e.currentTarget);
+  });
+
   el("btn-add-seat").addEventListener("click", () => {
     if (state.activeSeats.length >= 6) return;
     const stanceKeys = Object.keys(state.catalog.stances);
@@ -156,8 +236,8 @@ function bindStaticEvents() {
     state.activeSeats.push({
       seat_id: `seat_${Date.now()}`,
       display_name: `席位 ${state.activeSeats.length + 1}`,
-      provider: "openrouter",
-      model: "openai/gpt-4o",
+      provider: "antigravity_sub",
+      model: "default",
       stance_id: stKey,
       stance_name: state.catalog.stances[stKey]?.name || "第一性原理",
       stance_prompt: state.catalog.stances[stKey]?.prompt || "",
@@ -168,7 +248,6 @@ function bindStaticEvents() {
 
   el("btn-save-settings").addEventListener("click", handleSaveSettings);
 
-  // Main Deliberation Submit
   el("deliberation-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const question = el("input-question").value.trim();
@@ -183,7 +262,6 @@ function bindStaticEvents() {
     });
   });
 
-  // Follow-up Submit
   el("followup-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const constraint = el("input-followup").value.trim();
@@ -223,16 +301,29 @@ function updateEngineStatusPill() {
   const dot = el("engine-status-dot");
   const txt = el("engine-status-text");
 
-  if (s.effective_live_mode) {
-    const liveCount = Object.values(s.providers || {}).filter((p) => p.configured).length;
-    dot.classList.add("live");
-    txt.textContent = `真实 API 联网就绪（已激活 ${liveCount} 个模型源）`;
-  } else if (s.any_live_provider && s.force_demo_mode) {
+  const activeUsesRelay = state.activeSeats.some((seat) => seat.provider === "manual_relay");
+  const subReadyCount = ["chatgpt_sub", "claude_sub", "antigravity_sub"].filter(
+    (k) => s.providers?.[k]?.configured
+  ).length;
+  const apiReadyCount = Object.entries(s.providers || {}).filter(
+    ([k, v]) => !SUB_PROVIDER_IDS.has(k) && v.configured
+  ).length;
+
+  if (s.force_demo_mode) {
     dot.classList.remove("live");
     txt.textContent = "高仿真推演沙盒（已手动锁定离线模式）";
+  } else if (subReadyCount > 0 || apiReadyCount > 0) {
+    dot.classList.add("live");
+    const parts = [];
+    if (subReadyCount > 0) parts.push(`${subReadyCount} 路本机订阅`);
+    if (apiReadyCount > 0) parts.push(`${apiReadyCount} 路 API`);
+    txt.textContent = `真机思辨就绪（已激活 ${parts.join(" + ")}）`;
+  } else if (activeUsesRelay) {
+    dot.classList.add("live");
+    txt.textContent = "桌面/网页订阅接力模式（免 CLI · 逐阶段复制粘贴）";
   } else {
     dot.classList.remove("live");
-    txt.textContent = "内置高仿真推演沙盒 · 点击接入真实大模型 API";
+    txt.textContent = "推演沙盒就绪 · 点击接入本机 GPT/Claude/Antigravity 订阅或 API";
   }
 }
 
@@ -254,6 +345,7 @@ function renderLineupTemplates() {
       if (found) {
         state.activeSeats = structuredClone(found.seats);
         renderActiveSeatsStrip();
+        updateEngineStatusPill();
       }
     });
   });
@@ -367,7 +459,7 @@ function renderSessionList() {
 }
 
 /* ==========================================================================
-   Live Deliberation Execution & SSE Event Handling
+   Live Deliberation Execution & Manual Subscription Relay
    ========================================================================== */
 
 function resetDeliberationDOM(question, context, mode) {
@@ -387,6 +479,8 @@ function resetDeliberationDOM(question, context, mode) {
   }
   el("active-session-meta").innerHTML = `<span>协议：${escapeHtml(MODE_NAMES[mode] || mode)}</span>`;
 
+  el("manual-relay-zone").hidden = true;
+  el("manual-relay-zone").innerHTML = "";
   el("dossier-container").hidden = true;
   el("dossier-kpis").hidden = true;
   el("dossier-markdown").innerHTML = "";
@@ -404,11 +498,9 @@ function resetDeliberationDOM(question, context, mode) {
   el("count-rebuttal").textContent = "0";
   el("count-vote").textContent = "0";
 
-  const tabReb = el("tab-rebuttal");
-  const tabVote = el("tab-vote");
   const isFast = mode === "fast_council";
-  tabReb.hidden = isFast;
-  tabVote.hidden = isFast;
+  el("tab-rebuttal").hidden = isFast;
+  el("tab-vote").hidden = isFast;
   switchInspectorTab("propose");
 }
 
@@ -457,6 +549,66 @@ function stopElapsedTimer(finalSec) {
   if (node && typeof finalSec === "number") {
     node.textContent = `总耗时 ${finalSec.toFixed(1)}s`;
   }
+}
+
+function appendManualRelayCard(relay) {
+  const zone = el("manual-relay-zone");
+  zone.hidden = false;
+
+  const card = document.createElement("div");
+  card.id = `relay-card-${relay.relay_id}`;
+  card.className = "relay-card";
+  card.innerHTML = `
+    <div class="sub-card-head">
+      <div>
+        <span class="sub-status-tag ready" style="background:var(--accent-warm-soft);color:var(--accent-warm);">桌面/网页订阅接力</span>
+        <strong style="margin-left:6px;">${escapeHtml(relay.phase_label)} · 请使用本机【${escapeHtml(relay.seat_name)}】作答</strong>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn-secondary" data-copy-prompt>复制本轮提示词</button>
+        <button type="button" class="btn-secondary" data-skip-relay title="若不想手动粘贴，可由此席沙盒自动代答">此步自动代答</button>
+      </div>
+    </div>
+    <details style="font-size:12px;color:var(--ink-secondary);">
+      <summary style="cursor:pointer;">展开查看待发送给 ${escapeHtml(relay.target_app)} 的完整脱敏提示词</summary>
+      <pre style="margin-top:6px;padding:10px;background:var(--bg-subtle);border-radius:6px;white-space:pre-wrap;max-height:180px;overflow-y:auto;">${escapeHtml(relay.prompt)}</pre>
+    </details>
+    <textarea class="relay-textarea" placeholder="1. 点击右上角『复制本轮提示词』粘贴至你本地的 ChatGPT / Claude / Antigravity 窗口；&#10;2. 将其生成的完整回复粘贴在此处，点击下方按钮提交…"></textarea>
+    <div style="display:flex;justify-content:flex-end;">
+      <button type="button" class="btn-primary" data-submit-relay style="padding:7px 16px;font-size:13px;">提交订阅回复并继续</button>
+    </div>
+  `;
+
+  card.querySelector("[data-copy-prompt]").addEventListener("click", (e) => {
+    copyTextSafe(relay.prompt, e.currentTarget, "提示词已复制 ✓");
+  });
+
+  card.querySelector("[data-skip-relay]").addEventListener("click", async (e) => {
+    e.currentTarget.disabled = true;
+    await submitManualRelay(relay.relay_id, { content: "", use_demo_fallback: true });
+    removeManualRelayCard(relay.relay_id);
+  });
+
+  card.querySelector("[data-submit-relay]").addEventListener("click", async (e) => {
+    const val = card.querySelector("textarea").value.trim();
+    if (!val) {
+      card.querySelector("textarea").focus();
+      return;
+    }
+    e.currentTarget.disabled = true;
+    e.currentTarget.textContent = "提交中…";
+    await submitManualRelay(relay.relay_id, { content: val, use_demo_fallback: false });
+    removeManualRelayCard(relay.relay_id);
+  });
+
+  zone.appendChild(card);
+}
+
+function removeManualRelayCard(relayId) {
+  const node = el(`relay-card-${relayId}`);
+  if (node) node.remove();
+  const zone = el("manual-relay-zone");
+  if (!zone.children.length) zone.hidden = true;
 }
 
 async function launchDeliberation(payload) {
@@ -526,13 +678,12 @@ function handleStreamEvent(evt, activePhases) {
     case "session_init": {
       state.currentSessionId = evt.session_id;
       activePhases = evt.phases || activePhases;
-      const engineBadge = evt.live_mode ? "真实大模型联网思辨" : "内置高仿真推演沙盒";
+      const engineBadge = evt.live_mode ? "真实订阅 / API 思辨" : "内置高仿真推演沙盒";
       el("active-session-meta").innerHTML = `
         <span class="alias-pill">${escapeHtml(MODE_NAMES[evt.mode] || evt.mode)}</span>
         <span class="alias-pill">${escapeHtml(engineBadge)}</span>
         <span>会话 <code>${escapeHtml(evt.session_id)}</code></span>
       `;
-      // Pre-create proposal streaming cards
       el("panel-propose").innerHTML = (evt.seats || [])
         .map(
           (s) => `
@@ -540,7 +691,9 @@ function handleStreamEvent(evt, activePhases) {
             <div class="delib-card-head">
               <div>
                 <strong>${escapeHtml(s.display_name)}</strong>
-                <div style="font-size:12px;color:var(--accent-primary);">${escapeHtml(s.stance_name)}</div>
+                <div style="font-size:12px;color:var(--accent-primary);">
+                  ${escapeHtml(s.stance_name)} ${s.routed_note ? `· <span style="color:var(--ink-muted);">${escapeHtml(s.routed_note)}</span>` : ""}
+                </div>
               </div>
               <span class="alias-pill">盲评代号 · 方案 ${escapeHtml(s.alias)}</span>
             </div>
@@ -549,6 +702,16 @@ function handleStreamEvent(evt, activePhases) {
         `
         )
         .join("");
+      return activePhases;
+    }
+
+    case "manual_relay_needed": {
+      appendManualRelayCard(evt.relay);
+      return activePhases;
+    }
+
+    case "manual_relay_done": {
+      removeManualRelayCard(evt.relay_id);
       return activePhases;
     }
 
@@ -589,16 +752,13 @@ function handleStreamEvent(evt, activePhases) {
         bodyNode.classList.remove("streaming-cursor");
         bodyNode.innerHTML = renderMarkdown(p.content);
       }
-      const curCount = Number(el("count-propose").textContent || 0) + 1;
-      el("count-propose").textContent = String(curCount);
+      el("count-propose").textContent = String(Number(el("count-propose").textContent || 0) + 1);
       return activePhases;
     }
 
     case "review_ready": {
-      const rev = evt.review;
-      el("panel-critique").insertAdjacentHTML("beforeend", buildReviewCardHTML(rev));
-      const curCount = Number(el("count-critique").textContent || 0) + 1;
-      el("count-critique").textContent = String(curCount);
+      el("panel-critique").insertAdjacentHTML("beforeend", buildReviewCardHTML(evt.review));
+      el("count-critique").textContent = String(Number(el("count-critique").textContent || 0) + 1);
       return activePhases;
     }
 
@@ -628,21 +788,15 @@ function handleStreamEvent(evt, activePhases) {
     }
 
     case "rebuttal_ready": {
-      const t = evt.turn;
       const grid = el(`rebuttal-grid-${evt.round_num}`);
-      if (grid) {
-        grid.insertAdjacentHTML("beforeend", buildRebuttalCardHTML(t));
-      }
-      const curCount = Number(el("count-rebuttal").textContent || 0) + 1;
-      el("count-rebuttal").textContent = String(curCount);
+      if (grid) grid.insertAdjacentHTML("beforeend", buildRebuttalCardHTML(evt.turn));
+      el("count-rebuttal").textContent = String(Number(el("count-rebuttal").textContent || 0) + 1);
       return activePhases;
     }
 
     case "vote_ready": {
-      const v = evt.vote;
-      el("panel-vote").insertAdjacentHTML("beforeend", buildVoteCardHTML(v));
-      const curCount = Number(el("count-vote").textContent || 0) + 1;
-      el("count-vote").textContent = String(curCount);
+      el("panel-vote").insertAdjacentHTML("beforeend", buildVoteCardHTML(evt.vote));
+      el("count-vote").textContent = String(Number(el("count-vote").textContent || 0) + 1);
       return activePhases;
     }
 
@@ -801,14 +955,13 @@ async function loadHistoricalSession(sessionId) {
   renderPhaseStepper(phases, "synthesize", true);
   stopElapsedTimer(sess.metrics?.duration_sec);
 
-  const engineBadge = sess.live_mode ? "真实大模型联网思辨" : "内置高仿真推演沙盒";
+  const engineBadge = sess.live_mode ? "真实订阅 / API 思辨" : "内置高仿真推演沙盒";
   el("active-session-meta").innerHTML = `
     <span class="alias-pill">${escapeHtml(MODE_NAMES[sess.mode] || sess.mode)}</span>
     <span class="alias-pill">${escapeHtml(engineBadge)}</span>
     <span>会话 <code>${escapeHtml(sess.session_id)}</code></span>
   `;
 
-  // Proposals
   const proposals = sess.proposals || [];
   el("count-propose").textContent = String(proposals.length);
   el("panel-propose").innerHTML = proposals
@@ -828,12 +981,10 @@ async function loadHistoricalSession(sessionId) {
     )
     .join("");
 
-  // Reviews
   const reviews = sess.peer_reviews || [];
   el("count-critique").textContent = String(reviews.length);
   el("panel-critique").innerHTML = reviews.map(buildReviewCardHTML).join("");
 
-  // Rebuttals
   const rebRounds = sess.rebuttal_rounds || [];
   let rebCount = 0;
   el("panel-rebuttal").innerHTML = rebRounds
@@ -850,12 +1001,10 @@ async function loadHistoricalSession(sessionId) {
     .join("");
   el("count-rebuttal").textContent = String(rebCount);
 
-  // Votes
   const votes = sess.final_votes || [];
   el("count-vote").textContent = String(votes.length);
   el("panel-vote").innerHTML = votes.map(buildVoteCardHTML).join("");
 
-  // Telemetry & Scoreboard
   const sb = sess.final_scoreboard || sess.initial_scoreboard;
   state.convergenceCurve = sess.metrics?.convergence_curve || [];
   if (sb) {
@@ -863,7 +1012,6 @@ async function loadHistoricalSession(sessionId) {
     renderTelemetryPanels(sb, sess.final_scoreboard ? "终局表决" : "盲评初筛");
   }
 
-  // Synthesis Dossier
   if (sess.synthesis?.content) {
     el("dossier-container").hidden = false;
     el("dossier-arbiter-title").textContent = `共同最优决策白皮书 · ${sess.synthesis.arbiter_name}`;
@@ -874,10 +1022,16 @@ async function loadHistoricalSession(sessionId) {
 }
 
 /* ==========================================================================
-   Settings & Lineup Editor Modal
+   Settings, Local Subscription & Seat Editor Modal
    ========================================================================== */
 
-function openSettingsModal(initialTab = "keys") {
+async function openSettingsModal(initialTab = "subs") {
+  try {
+    state.subStatus = await fetchSubscriptionStatus();
+  } catch {
+    // Keep cached subStatus
+  }
+  renderSubscriptionPane();
   renderProviderKeyRows();
   renderSeatEditorRows();
   switchModalTab(initialTab);
@@ -892,8 +1046,99 @@ function switchModalTab(tab) {
   document.querySelectorAll("[data-mtab]").forEach((b) => {
     b.classList.toggle("active", b.dataset.mtab === tab);
   });
+  el("modal-pane-subs").hidden = tab !== "subs";
   el("modal-pane-keys").hidden = tab !== "keys";
   el("modal-pane-seats").hidden = tab !== "seats";
+}
+
+function renderSubscriptionPane() {
+  const subData = state.subStatus || {};
+  const subs = subData.subscriptions || {};
+  const cliPaths = state.settings?.cli_paths || {};
+
+  el("subscription-cards-list").innerHTML = Object.values(subs)
+    .map((info) => {
+      const isReady = info.installed || info.bridged;
+      const statusText = info.installed
+        ? `● 本机已安装 (${info.binary_name} · ${info.version})`
+        : info.bridged
+          ? `● 远程桥接在线 (${(info.bridged_hosts || []).join(", ")})`
+          : "未在当前主机检出 CLI";
+
+      return `
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <strong>${escapeHtml(info.title)}</strong>
+            <span class="sub-status-tag ${isReady ? "ready" : ""}">${escapeHtml(statusText)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(info.login_hint)}</div>
+          <div class="code-cmd-bar">
+            <code>${escapeHtml(info.install_cmd)}</code>
+            <button type="button" class="btn-secondary" data-copy-subcmd="${escapeHtml(info.install_cmd)}" style="padding:2px 8px;font-size:11.5px;">复制安装命令</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input
+              type="text"
+              class="provider-input"
+              style="flex:1;min-width:220px;"
+              data-cli-path="${escapeHtml(info.id)}"
+              value="${escapeHtml(cliPaths[info.id] || "")}"
+              placeholder="可选：手动指定可执行文件绝对路径（默认自动从 PATH 搜索 ${escapeHtml(info.binary_path || "")}）"
+            />
+            <button type="button" class="btn-secondary" data-test-sub="${escapeHtml(info.id)}">实测订阅调用</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  el("subscription-cards-list")
+    .querySelectorAll("[data-copy-subcmd]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => copyTextSafe(btn.dataset.copySubcmd, btn));
+    });
+
+  el("subscription-cards-list")
+    .querySelectorAll("[data-test-sub]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const subId = btn.dataset.testSub;
+        const pathInp = document.querySelector(`[data-cli-path="${subId}"]`);
+        const orig = btn.textContent;
+        btn.textContent = "调用中…";
+        btn.disabled = true;
+        try {
+          const res = await testSubscriptionCli({
+            sub_id: subId,
+            binary_path: pathInp ? pathInp.value.trim() : undefined,
+          });
+          el("settings-save-feedback").textContent = res.ok
+            ? `✓ ${subId}: ${res.message}`
+            : `✕ ${subId}: ${res.message}`;
+        } finally {
+          btn.textContent = orig;
+          btn.disabled = false;
+        }
+      });
+    });
+
+  // Bridge pairing command & worker status
+  const bridge = subData.bridge || {};
+  const workers = bridge.active_workers || [];
+  const badge = el("bridge-workers-badge");
+  if (workers.length > 0) {
+    badge.classList.add("ready");
+    badge.textContent = `● 已连接 ${workers.length} 台本机 (${workers.map((w) => w.hostname).join(", ")})`;
+  } else {
+    badge.classList.remove("ready");
+    badge.textContent = "当前无远程桥接节点";
+  }
+  const originUrl = window.location.origin || "http://127.0.0.1:8000";
+  el("bridge-cmd-text").textContent = `python3 agora_local_bridge.py --server ${originUrl} --token ${bridge.pairing_token || ""}`;
+
+  // MCP config preview
+  const mcpObj = subData.mcp_configs?.antigravity_and_claude || {};
+  el("mcp-json-preview").textContent = JSON.stringify(mcpObj, null, 2);
 }
 
 function renderProviderKeyRows() {
@@ -903,8 +1148,9 @@ function renderProviderKeyRows() {
   el("input-ollama-url").value = s.ollama_base_url || "http://localhost:11434/v1";
   el("chk-ollama-enabled").checked = Boolean(s.ollama_enabled);
 
+  // Only show API-key-based providers in the API Keys tab
   const keyProviders = Object.values(state.catalog.providers || {}).filter(
-    (p) => p.id !== "ollama"
+    (p) => p.id !== "ollama" && !SUB_PROVIDER_IDS.has(p.id)
   );
 
   el("providers-config-list").innerHTML = keyProviders
@@ -989,7 +1235,7 @@ function renderSeatEditorRows() {
       const provOptions = providers
         .map(
           (p) =>
-            `<option value="${escapeHtml(p.id)}" ${p.id === seat.provider ? "selected" : ""}>${escapeHtml(p.id)} · ${escapeHtml(p.name.split(" ")[0])}</option>`
+            `<option value="${escapeHtml(p.id)}" ${p.id === seat.provider ? "selected" : ""}>${escapeHtml(p.name.split(" (")[0])}</option>`
         )
         .join("");
 
@@ -1004,7 +1250,7 @@ function renderSeatEditorRows() {
         <div class="seat-editor-row" data-seat-idx="${idx}">
           <input type="text" data-field="display_name" value="${escapeHtml(seat.display_name)}" placeholder="席位显示名" />
           <select data-field="provider">${provOptions}</select>
-          <input type="text" data-field="model" value="${escapeHtml(seat.model)}" placeholder="模型 ID (如 gpt-4o)" />
+          <input type="text" data-field="model" value="${escapeHtml(seat.model)}" placeholder="模型 ID (订阅填 default)" />
           <select data-field="stance_id">${stanceOptions}</select>
           <button type="button" class="btn-secondary" data-remove-seat="${idx}" ${state.activeSeats.length <= 2 ? "disabled" : ""}>移除</button>
         </div>
@@ -1035,6 +1281,7 @@ function renderSeatEditorRows() {
             }
           }
           renderActiveSeatsStrip();
+          updateEngineStatusPill();
         });
       });
     });
@@ -1048,6 +1295,7 @@ function renderSeatEditorRows() {
         state.activeSeats.splice(idx, 1);
         renderSeatEditorRows();
         renderActiveSeatsStrip();
+        updateEngineStatusPill();
       });
     });
 }
@@ -1059,8 +1307,14 @@ async function handleSaveSettings() {
     if (val) keysDelta[inp.dataset.keyInput] = val;
   });
 
+  const cliPathsDelta = {};
+  document.querySelectorAll("[data-cli-path]").forEach((inp) => {
+    cliPathsDelta[inp.dataset.cliPath] = inp.value.trim();
+  });
+
   const payload = {
     keys: keysDelta,
+    cli_paths: cliPathsDelta,
     force_demo_mode: el("chk-force-demo").checked,
     custom_base_url: el("input-custom-url").value.trim(),
     ollama_base_url: el("input-ollama-url").value.trim(),
@@ -1068,11 +1322,11 @@ async function handleSaveSettings() {
     default_seats: state.activeSeats,
   };
 
-  // Also persist ollama_enabled via settings endpoint
   state.settings = await saveSettings(payload);
+  state.subStatus = await fetchSubscriptionStatus();
   updateEngineStatusPill();
   renderActiveSeatsStrip();
-  el("settings-save-feedback").textContent = "✓ 配置与默认席位已保存生效！";
+  el("settings-save-feedback").textContent = "✓ 订阅路径、密钥与默认席位已保存生效！";
   setTimeout(() => closeSettingsModal(), 450);
 }
 

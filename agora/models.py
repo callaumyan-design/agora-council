@@ -124,9 +124,10 @@ class FinalVoteRecord(BaseModel):
 
 
 class ProviderKeyUpdate(BaseModel):
-    """Update API credentials and custom endpoints."""
+    """Update API credentials, subscription CLI paths, and custom endpoints."""
 
     keys: Dict[str, str] = Field(default_factory=dict, description="Provider ID -> API key (empty string clears)")
+    cli_paths: Optional[Dict[str, str]] = Field(default=None, description="Custom executable paths for chatgpt_sub, claude_sub, antigravity_sub")
     custom_base_url: Optional[str] = None
     custom_model_hint: Optional[str] = None
     ollama_base_url: Optional[str] = None
@@ -144,3 +145,35 @@ class ProviderTestRequest(BaseModel):
     api_key: Optional[str] = None
     model: Optional[str] = None
     base_url: Optional[str] = None
+
+
+class SubscriptionTestRequest(BaseModel):
+    """Test an official local subscription CLI (or remote bridge worker)."""
+
+    sub_id: Literal["chatgpt_sub", "claude_sub", "antigravity_sub"]
+    binary_path: Optional[str] = None
+    model: Optional[str] = None
+
+
+class RelaySubmitRequest(BaseModel):
+    """Submit user-pasted response from ChatGPT / Claude / Antigravity desktop or web window."""
+
+    content: str = ""
+    use_demo_fallback: bool = False
+
+
+class BridgeHeartbeatRequest(BaseModel):
+    worker_id: str
+    hostname: str = "local-pc"
+    capabilities: Dict[str, Any] = Field(default_factory=dict)
+
+
+class BridgeChunkRequest(BaseModel):
+    task_id: str
+    delta: str
+
+
+class BridgeCompleteRequest(BaseModel):
+    task_id: str
+    content: str = ""
+    error: Optional[str] = None

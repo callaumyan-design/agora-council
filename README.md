@@ -42,12 +42,18 @@
   - **深度思辨博弈 (`deep_debate`)**：完整 5 阶段 + 可配置 $1\text{–}3$ 轮交锋反驳，适合重大复杂决策。
   - **快速合议 (`fast_council`)**：3 阶段极速盲评与裁决，兼顾多模型视角与低延迟。
   - **红蓝军极限施压 (`red_blue`)**：自动编排「蓝军主推 vs 红军狙击 vs 务实审计 vs 尾部风险」四方对抗，专为 Go / No-Go 拍板设计。
-- **全主流大模型原生兼容（国际 + 国内 + 本地 + 沙盒演示）**：
-  - **国际官方直连**：OpenAI (`gpt-4o`, `gpt-4.1`, `o3-mini`)、Anthropic (`claude-sonnet-4`, `claude-3-7-sonnet`)、Google Gemini (`gemini-2.5-pro`, `gemini-2.5-flash`)、xAI (`grok-3`)
-  - **国内旗舰直连**：DeepSeek (`deepseek-reasoner` R1 / `deepseek-chat` V3)、通义千问 (`qwen-max`, `qwq-32b`)、Kimi (`kimi-k2`)、智谱 (`glm-4-plus`)
-  - **单钥聚合网关**：OpenRouter（1 个 Key 调动全球异构模型）、SiliconFlow 硅基流动（1 个 Key 调动国内异构开源旗舰）
-  - **本地与私有网关**：Ollama 本地零成本推理、任意 OpenAI 兼容网关（OneAPI / NewAPI / vLLM / LiteLLM）
-  - **零门槛高仿真推演沙盒**：未配置 API Key 时自动启用内置多视角推演引擎，开箱即用体验完整 5 阶段思辨流与数学计分体系；填入任意 API Key 后无缝切换真实并发流式调用。
+- **全主流大模型原生兼容（本机订阅免 API 费 + 国际/国内 API + 本地模型 + 沙盒演示）**：
+  - **本机三大订阅直调（零 API 扣费，100% 官方合规通道）**：
+    - **ChatGPT Plus / Pro 订阅**：通过官方 OpenAI Codex CLI (`codex exec --sandbox read-only`) 直接复用本机登录额度。
+    - **Claude Pro / Max 订阅**：通过官方 Claude Code CLI (`claude -p --output-format stream-json`) 直接复用本机订阅并实时流式输出。
+    - **Google Antigravity / AI Pro 订阅**：通过官方 Antigravity CLI (`agy -p`) 或 Gemini CLI (`gemini -p`) 直接复用 Google 订阅。
+    - *安全隔离设计*：调用本机订阅时自动在只读临时沙盒目录运行，并自动剥离冲突的环境变量 API Key，确保走你的个人订阅 OAuth 而不误扣 API 余额。
+  - **四种本机订阅使用形态全覆盖**：
+    1. **本机直跑（最推荐）**：下载运行包到本地电脑，双击 `start.bat` (Windows) 或 `start_mac.command` / `./start.sh` (macOS/Linux)，自动识别本机已登录订阅。
+    2. **单文件跨网桥接 (`bridge/agora_local_bridge.py`)**：服务端跑在云端/容器时，在本机终端运行零依赖桥接脚本即可将本机三大订阅实时桥接至议事厅。
+    3. **网页/桌面窗口免 CLI 接力 (`manual_relay`)**：不想装任何命令行？系统在每阶段自动生成脱敏提示词卡片，一键复制到你打开的 ChatGPT / Claude / Antigravity 窗口并粘贴回传。
+    4. **原生 MCP Server (`agora-mcp`)**：直接挂载进 Google Antigravity (`~/.gemini/config/mcp_config.json`)、Claude Desktop 或 Codex。
+  - **国际/国内官方 API 与聚合网关**：OpenRouter、OpenAI、Anthropic、Google Gemini、DeepSeek、硅基流动 SiliconFlow、通义千问、Kimi、智谱 GLM、xAI、Ollama 本地推理与自定义网关（支持**订阅席位 + API 席位自由混编**）。
 - **数学级共识度量**：内置 **Borda Count（博达计数法）**、四维准则加权分与 **Kendall's $W$ 协同一致度系数**，精确量化模型间是「高度收敛」还是「存在结构性分歧」。
 - **人工追问与约束注入**：在得出最优解后，可随时追加新约束（如「预算砍半」「周期压缩至 6 周」）发起增量再博弈。
 - **全链路本地持久化与一键导出**：基于本地 SQLite (`data/agora.db`) 留存全部历史会话、轮次演进与投票矩阵，支持一键导出 Markdown 决策白皮书或 JSON 审计包，同时提供终端 `agora` CLI 工具。
