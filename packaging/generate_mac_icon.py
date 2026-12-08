@@ -103,12 +103,19 @@ def render_icon_png(size: int) -> bytes:
     rows = bytearray()
     px = 120.0 / float(size)
 
-    # Ensure crisp stroke visibility even at 16x16 / 32x32 taskbar sizes
-    border_hw = max(1.3, 0.65 * px)
-    axis_hw = max(0.95, 0.58 * px)
-    colure_hw = max(1.0, 0.58 * px)
-    ecliptic_hw = max(1.2, 0.64 * px)
-    meridian_hw = max(1.65, 0.72 * px)
+    # Ensure crisp, unbroken stroke visibility at 16x16 / 24x24 / 32x32 / 48x48 taskbar & Explorer sizes
+    if size <= 48:
+        border_hw = max(1.3, 0.85 * px)
+        axis_hw = max(0.95, 0.72 * px)
+        colure_hw = max(1.0, 0.72 * px)
+        ecliptic_hw = max(1.2, 0.80 * px)
+        meridian_hw = max(1.65, 0.92 * px)
+    else:
+        border_hw = max(1.3, 0.65 * px)
+        axis_hw = max(0.95, 0.58 * px)
+        colure_hw = max(1.0, 0.58 * px)
+        ecliptic_hw = max(1.2, 0.64 * px)
+        meridian_hw = max(1.65, 0.72 * px)
 
     # Precompute rotation for -24 deg tilted ecliptic ring (rotate point by +24 deg)
     rad24 = math.radians(24.0)

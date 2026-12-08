@@ -64,9 +64,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>local.agora.council</string>
   <key>CFBundleVersion</key>
-  <string>2.6.0</string>
+  <string>2.6.1</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.6.0</string>
+  <string>2.6.1</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
@@ -121,7 +121,7 @@ chmod 0755 "$MAC_STAGE/首次打开一键解除Mac拦截并启动.command"
 
 cat > "$MAC_STAGE/macOS使用说明.txt" <<'EOF'
 ====================================================================
-  枢机 · Agora Council v2.6.0 — macOS 原生通用独立桌面应用 (M系 + Intel)
+  枢机 · Agora Council v2.6.1 — macOS 原生通用独立桌面应用 (M系 + Intel)
 ====================================================================
 
 本应用包同时内嵌 Apple Silicon (arm64) 与 Intel (x86_64) 原生双架构 WKWebView 桌面引擎，

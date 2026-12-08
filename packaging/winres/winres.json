@@ -2,7 +2,13 @@
   "RT_GROUP_ICON": {
     "#1": {
       "0000": [
-        "../AgoraCouncil.png"
+        "../AgoraCouncil_256.png",
+        "../AgoraCouncil_128.png",
+        "../AgoraCouncil_64.png",
+        "../AgoraCouncil_48.png",
+        "../AgoraCouncil_32.png",
+        "../AgoraCouncil_24.png",
+        "../AgoraCouncil_16.png"
       ]
     }
   },
@@ -11,7 +17,7 @@
       "0409": {
         "identity": {
           "name": "local.agora.council",
-          "version": "2.6.0.0"
+          "version": "2.6.1.0"
         },
         "description": "枢机 · Agora Council — 多模型协同思辨与最优决策桌面应用",
         "minimum-os": "win10",
@@ -35,18 +41,18 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "2.6.0.0",
-          "product_version": "2.6.0.0"
+          "file_version": "2.6.1.0",
+          "product_version": "2.6.1.0"
         },
         "info": {
           "0409": {
             "FileDescription": "Agora Council — Multi-LLM Deliberation Studio",
-            "FileVersion": "2.6.0.0",
+            "FileVersion": "2.6.1.0",
             "InternalName": "AgoraCouncil",
             "LegalCopyright": "MIT License",
             "OriginalFilename": "AgoraCouncil.exe",
             "ProductName": "Agora Council",
-            "ProductVersion": "2.6.0"
+            "ProductVersion": "2.6.1"
           }
         }
       }

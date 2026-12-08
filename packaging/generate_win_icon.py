@@ -48,6 +48,13 @@ if __name__ == "__main__":
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("packaging/AgoraCouncil.png")
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.suffix.lower() == ".png":
-        target.write_bytes(render_icon_png(256))
+        png256 = render_icon_png(256)
+        target.write_bytes(png256)
+        # Also emit native SDF-rendered PNGs for every Windows Explorer / Taskbar size
+        # so go-winres embeds crisp small icons instead of downsampling thin 256px strokes.
+        stem = target.stem
+        for dim in (256, 128, 64, 48, 32, 24, 16):
+            data = png256 if dim == 256 else render_icon_png(dim)
+            (target.parent / f"{stem}_{dim}.png").write_bytes(data)
     else:
         build_ico(target)

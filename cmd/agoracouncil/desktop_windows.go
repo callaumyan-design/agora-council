@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"unsafe"
 
 	webview2 "github.com/jchv/go-webview2"
 )
@@ -57,11 +58,69 @@ func tryEdgeAppWindow(url, dataDir string) bool {
 	return false
 }
 
+func setWindowsAppID() {
+	shell32 := syscall.NewLazyDLL("shell32.dll")
+	proc := shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
+	if proc.Find() != nil {
+		return
+	}
+	if appID, err := syscall.UTF16PtrFromString("AgoraCouncil.Desktop.v2.6"); err == nil {
+		_, _, _ = proc.Call(uintptr(unsafe.Pointer(appID)))
+	}
+}
+
+func applyWindowIcons(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	user32 := syscall.NewLazyDLL("user32.dll")
+	getModuleHandleW := kernel32.NewProc("GetModuleHandleW")
+	getSystemMetrics := user32.NewProc("GetSystemMetrics")
+	loadImageW := user32.NewProc("LoadImageW")
+	sendMessageW := user32.NewProc("SendMessageW")
+	if getModuleHandleW.Find() != nil || loadImageW.Find() != nil || sendMessageW.Find() != nil {
+		return
+	}
+	hInst, _, _ := getModuleHandleW.Call(0)
+	if hInst == 0 {
+		return
+	}
+	const (
+		imageIcon   = 1
+		lrShared    = 0x00008000
+		wmSetIcon   = 0x0080
+		iconSmall   = 0
+		iconBig     = 1
+		smCxIcon    = 11
+		smCyIcon    = 12
+		smCxSmIcon  = 49
+		smCySmIcon  = 50
+	)
+	cxBig, _, _ := getSystemMetrics.Call(smCxIcon)
+	cyBig, _, _ := getSystemMetrics.Call(smCyIcon)
+	if cxBig == 0 || cyBig == 0 {
+		cxBig, cyBig = 48, 48
+	}
+	cxSm, _, _ := getSystemMetrics.Call(smCxSmIcon)
+	cySm, _, _ := getSystemMetrics.Call(smCySmIcon)
+	if cxSm == 0 || cySm == 0 {
+		cxSm, cySm = 16, 16
+	}
+	if hBig, _, _ := loadImageW.Call(hInst, uintptr(1), imageIcon, cxBig, cyBig, lrShared); hBig != 0 {
+		_, _, _ = sendMessageW.Call(hwnd, wmSetIcon, iconBig, hBig)
+	}
+	if hSm, _, _ := loadImageW.Call(hInst, uintptr(1), imageIcon, cxSm, cySm, lrShared); hSm != 0 {
+		_, _, _ = sendMessageW.Call(hwnd, wmSetIcon, iconSmall, hSm)
+	}
+}
+
 func runDesktopWindow(url, dataDir string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	enableWindowsDPI()
+	setWindowsAppID()
 
 	wvData := filepath.Join(dataDir, "webview2")
 	_ = os.MkdirAll(wvData, 0o700)
@@ -86,6 +145,7 @@ func runDesktopWindow(url, dataDir string) error {
 	}
 	defer w.Destroy()
 
+	applyWindowIcons(uintptr(w.Window()))
 	w.SetSize(980, 660, webview2.HintMin)
 	w.SetSize(1320, 860, webview2.HintNone)
 	w.Navigate(url)

@@ -81,8 +81,8 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	var healthObj map[string]any
 	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
 	resHealth.Body.Close()
-	if healthObj["version"] != "2.6.0" {
-		t.Fatalf("expected version 2.6.0, got %v", healthObj["version"])
+	if healthObj["version"] != "2.6.1" {
+		t.Fatalf("expected version 2.6.1, got %v", healthObj["version"])
 	}
 	if _, ok := healthObj["desktop_app"]; !ok {
 		t.Fatalf("health response missing desktop_app field")
