@@ -14,6 +14,8 @@ def test_api_end_to_end(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["status"] == "ok"
+    assert r_health.json()["version"] == "2.2.0"
+    assert r_health.json()["desktop_app"] is False
 
     r_cat = client.get("/api/catalog")
     assert r_cat.status_code == 200

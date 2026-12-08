@@ -10,8 +10,9 @@ Supports seamless hybrid execution across:
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple
 
 from .bridge_hub import LocalBridgeHub, ManualRelayBroker
 from .demo_simulator import (
@@ -38,6 +39,210 @@ from .scoring import (
     strip_reasoning_blocks,
 )
 from .storage import AgoraStorage
+
+
+CORE_AUTO_STANCES = [
+    "first_principles",
+    "devils_advocate",
+    "pragmatic_operator",
+    "long_term_strategist",
+    "quant_risk",
+    "user_humanist",
+]
+
+
+def _domain_stance_order(question: str, context: str) -> Tuple[List[str], str]:
+    blob = f"{question} {context}".lower()
+    scores = {
+        "tech": sum(
+            1
+            for kw in ("架构", "数据库", "微服务", "性能", "系统", "技术", "代码", "部署", "ai", "模型", "开源", "rust", "go", "postgres", "tidb", "api")
+            if kw in blob
+        ),
+        "biz": sum(
+            1
+            for kw in ("战略", "商业", "saas", "客户", "增长", "市场", "定价", "融资", "营收", "plg", "私有化", "商业化", "竞争")
+            if kw in blob
+        ),
+        "fin": sum(
+            1
+            for kw in ("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力")
+            if kw in blob
+        ),
+        "people": sum(
+            1
+            for kw in ("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙")
+            if kw in blob
+        ),
+    }
+    best = max(scores, key=lambda k: scores[k])
+    if best == "tech" and scores["tech"] > 0:
+        return (
+            ["first_principles", "pragmatic_operator", "devils_advocate", "quant_risk", "long_term_strategist", "user_humanist"],
+            "技术与架构议题",
+        )
+    if best == "fin" and scores["fin"] > 0:
+        return (
+            ["quant_risk", "devils_advocate", "first_principles", "long_term_strategist", "pragmatic_operator", "user_humanist"],
+            "预算与风险赔率议题",
+        )
+    if best == "people" and scores["people"] > 0:
+        return (
+            ["user_humanist", "first_principles", "devils_advocate", "pragmatic_operator", "long_term_strategist", "quant_risk"],
+            "产品、组织与个人抉择议题",
+        )
+    return (
+        ["long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "user_humanist", "first_principles"],
+        "商业战略与路径抉择议题",
+    )
+
+
+def _model_preferred_stances(seat: Dict[str, Any]) -> List[str]:
+    blob = f"{seat.get('model', '')} {seat.get('provider', '')} {seat.get('display_name', '')}".lower()
+    if any(k in blob for k in ("deepseek-reasoner", "deepseek-r1", "o1", "o3")):
+        return ["quant_risk", "first_principles"]
+    if any(k in blob for k in ("claude", "anthropic")):
+        return ["devils_advocate", "user_humanist"]
+    if any(k in blob for k in ("gemini", "antigravity")):
+        return ["long_term_strategist", "first_principles"]
+    if any(k in blob for k in ("codex", "chatgpt", "openai", "gpt")):
+        return ["first_principles", "pragmatic_operator"]
+    if any(k in blob for k in ("qwen", "kimi", "glm", "ollama")):
+        return ["pragmatic_operator", "quant_risk"]
+    return []
+
+
+def _parse_role_assignment_json(raw: str) -> Dict[str, Dict[str, Any]]:
+    cleaned, _ = strip_reasoning_blocks(raw)
+    txt = cleaned or raw or ""
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        parsed = json.loads(txt[start : end + 1])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _auto_assign_seat_roles(
+    *,
+    seats: List[Dict[str, Any]],
+    question: str,
+    context: str,
+    mode: DeliberationMode,
+    resolved_endpoints: Dict[str, tuple],
+    bridge_hub: Optional[LocalBridgeHub],
+    force_all: bool,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Assign distinct, complementary, domain-aware roles to each participating AI."""
+    if mode == DeliberationMode.RED_BLUE:
+        rb_order = ["blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"]
+        for idx, s in enumerate(seats):
+            rk = rb_order[idx % len(rb_order)]
+            st = COGNITIVE_STANCES[rk]
+            s["stance_id"] = rk
+            s["stance_name"] = st["name"]
+            s["stance_prompt"] = st["prompt"]
+            s["role_reason"] = f"红蓝军对抗协议自动分派：{st['short']}"
+        return seats, True
+
+    need_assign = force_all or any(s.get("stance_id", "") in ("", "auto") for s in seats)
+    if not need_assign:
+        return seats, False
+
+    domain_order, domain_label = _domain_stance_order(question, context)
+    used: set[str] = set()
+    if not force_all:
+        for s in seats:
+            sid = s.get("stance_id", "")
+            if sid and sid != "auto":
+                used.add(sid)
+
+    def _pick_next(prefs: List[str]) -> str:
+        for p in prefs:
+            if p not in used:
+                used.add(p)
+                return p
+        for d in domain_order:
+            if d not in used:
+                used.add(d)
+                return d
+        for c in CORE_AUTO_STANCES:
+            if c not in used:
+                used.add(c)
+                return c
+        return domain_order[0]
+
+    for s in seats:
+        if not force_all and s.get("stance_id", "") not in ("", "auto"):
+            continue
+        picked = _pick_next(_model_preferred_stances(s))
+        st = COGNITIVE_STANCES[picked]
+        s["stance_id"] = picked
+        s["stance_name"] = st["name"]
+        s["stance_prompt"] = st["prompt"]
+        s["role_reason"] = f"针对{domain_label}自动匹配：{st['short']}"
+
+    # Optional fast live LLM coordinator upgrade (never blocks on manual_relay, strict 15s timeout)
+    coord_ep = None
+    for s in seats:
+        ep = resolved_endpoints.get(s["seat_id"])
+        if ep and ep[0] not in ("demo", "manual_relay"):
+            coord_ep = ep
+            break
+
+    if coord_ep is not None:
+        ep_prov, ep_model, ep_url, ep_key, _ = coord_ep
+        seat_desc = "\n".join(f"- {s['seat_id']}: {s['display_name']} ({s['model']})" for s in seats)
+        sys_p = "你是多模型决策议事厅的职责协调官。请根据用户的具体议题，为每位参会 AI 分配互不重叠、互补的核心思辨职责。必须仅输出严格 JSON 对象，不要附加解释。"
+        usr_p = (
+            f"【用户议题】{question}\n【背景约束】{context}\n【参会席位】\n{seat_desc}\n\n"
+            f"可选 stance_id 仅限：{', '.join(CORE_AUTO_STANCES)}\n"
+            '请输出 JSON，格式如下：\n{"seat_1":{"stance_id":"first_principles","role_title":"4-10字针对本议题的职责名","focus":"一句话具体负责什么"}}'
+        )
+        try:
+            res = await asyncio.wait_for(
+                stream_llm_completion(
+                    provider=ep_prov,
+                    model=ep_model,
+                    base_url=ep_url,
+                    api_key=ep_key,
+                    system_prompt=sys_p,
+                    user_prompt=usr_p,
+                    temperature=0.2,
+                    max_tokens=450,
+                    on_chunk=None,
+                    bridge_hub=bridge_hub,
+                ),
+                timeout=15.0,
+            )
+            if not res.error and res.content.strip():
+                parsed = _parse_role_assignment_json(res.content)
+                used_live: set[str] = set()
+                for s in seats:
+                    entry = parsed.get(s["seat_id"])
+                    if not isinstance(entry, dict):
+                        continue
+                    st_id = str(entry.get("stance_id", "")).strip()
+                    if st_id not in COGNITIVE_STANCES or st_id in used_live:
+                        continue
+                    used_live.add(st_id)
+                    st_meta = COGNITIVE_STANCES[st_id]
+                    s["stance_id"] = st_id
+                    title = str(entry.get("role_title", "")).strip()
+                    s["stance_name"] = title if title and len(title) <= 18 else st_meta["name"]
+                    focus = str(entry.get("focus", "")).strip()
+                    if focus:
+                        s["role_reason"] = focus
+                        s["stance_prompt"] = f"【本议题专属职责】{focus}\n{st_meta['prompt']}"
+                    else:
+                        s["stance_prompt"] = st_meta["prompt"]
+        except Exception:
+            pass
+
+    return seats, True
 
 
 def _prepare_seats(req: DeliberationRequest, raw_settings: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -208,6 +413,16 @@ async def run_deliberation_stream(
         )
         effective_context = f"{lineage_header}\n{effective_context}".strip()
 
+    seats, roles_auto_assigned = await _auto_assign_seat_roles(
+        seats=seats,
+        question=req.question,
+        context=effective_context,
+        mode=req.mode,
+        resolved_endpoints=resolved_endpoints,
+        bridge_hub=bridge_hub,
+        force_all=bool(req.auto_assign_roles),
+    )
+
     session = storage.create_session(
         question=req.question,
         context=effective_context,
@@ -241,7 +456,13 @@ async def run_deliberation_stream(
         "rebuttal_rounds": req.rebuttal_rounds if req.mode != DeliberationMode.FAST_COUNCIL else 0,
         "phases": phases_plan,
         "seats": seats,
+        "roles_auto_assigned": roles_auto_assigned,
     }
+    if roles_auto_assigned:
+        yield {
+            "type": "roles_assigned",
+            "seats": seats,
+        }
 
     total_tokens = 0
     total_calls = 0

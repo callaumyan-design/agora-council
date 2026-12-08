@@ -62,16 +62,22 @@
 
 ## 快速启动
 
-### 方式零：免安装独立桌面发行版（Windows `.exe` & macOS `.app`）
+### 方式零：免安装原生独立桌面应用（Windows & macOS，零黑框弹窗）
 
-无需安装 Python、Node.js 或任何运行库，所有前端与思辨引擎均已静态封装（可直接从运行中的 Web 界面右上角一键下载）：
+从 [GitHub Releases](https://github.com/callaumyan-design/agora-council/releases/latest) 直接下载对应平台安装包，无需安装 Python、Node.js 或任何运行库，双击即以**独立桌面窗口**启动（关闭窗口即自动退出内置服务）：
 
-- **Windows 独立单文件版**：[`dist/AgoraCouncil.exe`](file:///home/antigravity/agora-council/dist/AgoraCouncil.exe)（双击即自动弹出浏览器并扫描本机已登录的 `codex` / `claude` / `agy` 订阅；支持 `AgoraCouncil.exe --mcp`）。
-- **macOS 原生通用应用版（Apple Silicon M1–M4 + Intel 二合一）**：[`dist/AgoraCouncil-macOS.zip`](file:///home/antigravity/agora-council/dist/AgoraCouncil-macOS.zip)
-  - 解压后内含原生 **`AgoraCouncil.app`**（带高清 `AppIcon.icns` 图标与自动芯片架构识别）、`首次打开一键解除Mac拦截并启动.command`（自动执行 `xattr -cr` 清除下载隔离标记）与 `停止枢机后台服务.command`。
-  - 针对 macOS Finder 启动环境自动注入 `/opt/homebrew/bin`、`~/.nvm`、`~/.volta`、`~/.local/bin` 等路径，确保直接识别你 Mac 上的订阅 CLI；支持 `/Applications/AgoraCouncil.app/Contents/MacOS/AgoraCouncil --mcp` 挂载至 Mac 版 Antigravity IDE。
-  - 同时提供终端单文件二进制：[`dist/agoracouncil-macos-arm64`](file:///home/antigravity/agora-council/dist/agoracouncil-macos-arm64)（M 系芯片）与 [`dist/agoracouncil-macos-intel`](file:///home/antigravity/agora-council/dist/agoracouncil-macos-intel)（Intel 芯片）。
-- **一键重构建全平台发行包**：执行 `./build_mac.sh`（同时构建 macOS + Windows 全套产物）或 `./build_exe.sh`。
+- **Windows 原生桌面版（WebView2，无 CMD 弹窗）**：[`AgoraCouncil.exe`](https://github.com/callaumyan-design/agora-council/releases/latest/download/AgoraCouncil.exe) / [`AgoraCouncil-Windows-x64.zip`](https://github.com/callaumyan-design/agora-council/releases/latest/download/AgoraCouncil-Windows-x64.zip)
+  - 双击直接打开独立窗口（默认 1320×860，支持高分屏 DPI 与原生文件选择框）；支持 `AgoraCouncil.exe --mcp` 挂载至 Antigravity / Claude Desktop，或 `AgoraCouncil.exe --web` 以浏览器模式启动。
+- **macOS 原生通用桌面版（WKWebView，Apple Silicon M1–M4 + Intel 二合一）**：[`AgoraCouncil-macOS.zip`](https://github.com/callaumyan-design/agora-council/releases/latest/download/AgoraCouncil-macOS.zip)
+  - 解压后内含原生 **`AgoraCouncil.app`**（带 `AppIcon.icns` 图标与自动芯片架构识别）与 `首次打开一键解除Mac拦截并启动.command`（自动执行 `xattr -cr` 清除隔离标记）。
+  - 针对 macOS Finder 启动环境自动注入 `/opt/homebrew/bin`、`~/.nvm`、`~/.volta`、`~/.local/bin` 等路径，确保直接识别 Mac 上的订阅 CLI；支持 `/Applications/AgoraCouncil.app/Contents/MacOS/AgoraCouncil --mcp`。
+  - 同时提供终端单文件二进制：[`agoracouncil-macos-arm64`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-arm64) 与 [`agoracouncil-macos-intel`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-intel)。
+- **一键重构建全平台发行包**：执行 `./build_mac.sh` 或 `./build_exe.sh`。
+
+### 简洁工作台体验（v2.2.0）
+
+- **一键勾选 AI + 自动职责分配**：在主界面直接点击芯片增减参会 AI，默认开启 **「自动分配职责」**，系统会结合你的具体议题与各模型特点自动分派互不重叠的思辨视角（也可随时切回手动指定）。
+- **独立「模型与连接设置」页面**：将所有本机应用路径（支持手动填写路径 + 系统文件选择框「浏览…」+ 一键实测）、云端 API 密钥、Ollama / 自定义网关以及高级 Bridge/MCP 配置独立收口到清晰完整的设置页。
 
 ### 方式一：一键脚本启动（macOS / Linux / Windows 源码版）
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, Optional
@@ -85,12 +88,21 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         version=__version__,
         description="主流多模型协同思辨系统 — 同时支持本机 ChatGPT/Claude/Antigravity 订阅与云端 API",
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    cors_env = os.environ.get("AGORA_CORS_ORIGINS", "").strip()
+    if cors_env == "*":
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+    else:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     storage = AgoraStorage(db_path=db_path)
     bridge_hub = LocalBridgeHub(pairing_token=storage.get_or_create_bridge_token())
@@ -106,10 +118,59 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         return {
             "status": "ok",
             "version": __version__,
+            "desktop_app": False,
             "effective_live_mode": pub["effective_live_mode"],
             "any_live_provider": pub["any_live_provider"],
             "active_bridge_workers": len(bridge_hub.get_active_workers()),
         }
+
+    @app.post("/api/system/pick-file")
+    async def pick_local_file() -> Dict[str, Any]:
+        """Open a native OS file picker dialog so users can choose a local CLI/app path."""
+        try:
+            if sys.platform == "win32":
+                ps_script = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+                    "$dlg.Title = '选择本地 AI 应用或 CLI 可执行文件'; "
+                    "$dlg.Filter = '可执行文件 (*.exe;*.cmd;*.bat)|*.exe;*.cmd;*.bat|所有文件 (*.*)|*.*'; "
+                    "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }"
+                )
+                proc = await asyncio.create_subprocess_exec(
+                    "powershell",
+                    "-NoProfile",
+                    "-STA",
+                    "-Command",
+                    ps_script,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+                picked = (out or b"").decode("utf-8", errors="replace").strip()
+                if not picked:
+                    return {"ok": False, "cancelled": True}
+                return {"ok": True, "path": picked}
+            if sys.platform == "darwin":
+                proc = await asyncio.create_subprocess_exec(
+                    "osascript",
+                    "-e",
+                    'POSIX path of (choose file with prompt "选择本地 AI 应用或 CLI 可执行文件")',
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+                if proc.returncode != 0:
+                    return {"ok": False, "cancelled": True}
+                picked = (out or b"").decode("utf-8", errors="replace").strip()
+                return {"ok": True, "path": picked} if picked else {"ok": False, "cancelled": True}
+            return {
+                "ok": False,
+                "unsupported": True,
+                "detail": "当前环境不支持图形文件选择框，请直接手动输入文件路径。",
+            }
+        except Exception as exc:
+            return {"ok": False, "unsupported": True, "detail": str(exc)}
 
     @app.get("/api/catalog")
     async def get_catalog() -> Dict[str, Any]:
@@ -459,6 +520,6 @@ app = create_app()
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.environ.get("AGORA_HOST", "0.0.0.0")
+    host = os.environ.get("AGORA_HOST", "127.0.0.1")
     port = int(os.environ.get("AGORA_PORT", "8000"))
     uvicorn.run("agora.main:app", host=host, port=port, reload=False)

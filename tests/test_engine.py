@@ -3,7 +3,7 @@
 import pytest
 
 from agora.engine import run_deliberation_stream
-from agora.models import DeliberationMode, DeliberationRequest
+from agora.models import DeliberationMode, DeliberationRequest, SeatConfig
 from agora.providers import resolve_effective_endpoint
 from agora.storage import AgoraStorage
 
@@ -11,6 +11,7 @@ from agora.storage import AgoraStorage
 @pytest.mark.asyncio
 async def test_deep_debate_full_pipeline(tmp_path):
     storage = AgoraStorage(db_path=tmp_path / "test_agora.db")
+    storage.update_settings({"force_demo_mode": True})
     req = DeliberationRequest(
         question="初创公司应该优先切入私有化大客户还是公有云 PLG 订阅？",
         context="9人团队，14个月现金流",
@@ -46,6 +47,7 @@ async def test_deep_debate_full_pipeline(tmp_path):
 @pytest.mark.asyncio
 async def test_fast_council_and_red_blue_modes(tmp_path):
     storage = AgoraStorage(db_path=tmp_path / "test_modes.db")
+    storage.update_settings({"force_demo_mode": True})
 
     # Fast council skips rebuttal & vote
     req_fast = DeliberationRequest(
@@ -70,7 +72,8 @@ async def test_fast_council_and_red_blue_modes(tmp_path):
     assert stance_ids[:2] == ["blue_proponent", "red_prosecutor"]
 
 
-def test_single_key_smart_routing():
+def test_single_key_smart_routing(monkeypatch):
+    monkeypatch.setattr("agora.local_cli.find_cli_binary", lambda *a, **kw: None)
     # Only OpenRouter key configured -> Anthropic seat routes cleanly via OpenRouter
     raw_or = {"keys": {"openrouter": "sk-or-test123456"}, "force_demo_mode": False}
     prov, model, url, key, note = resolve_effective_endpoint("anthropic", "claude-sonnet-4-20250514", raw_or, 1)
@@ -85,3 +88,31 @@ def test_single_key_smart_routing():
     assert prov2 == "deepseek"
     assert model2 in ("deepseek-chat", "deepseek-reasoner")
     assert key2 == "sk-ds-99998888"
+
+
+@pytest.mark.asyncio
+async def test_auto_assign_roles_distinct_and_domain_aware(tmp_path):
+    storage = AgoraStorage(db_path=tmp_path / "test_auto_roles.db")
+    storage.update_settings({"force_demo_mode": True})
+    req = DeliberationRequest(
+        question="日订单峰值 1500 万的清结算数据库架构选 PostgreSQL 还是 TiDB？",
+        context="DBA 团队仅 4 人，高可用要求 99.99%",
+        mode=DeliberationMode.FAST_COUNCIL,
+        auto_assign_roles=True,
+        seats=[
+            SeatConfig(seat_id="s1", display_name="ChatGPT", provider="openai", model="gpt-4o", stance_id="auto"),
+            SeatConfig(seat_id="s2", display_name="Claude", provider="anthropic", model="claude-sonnet-4-20250514", stance_id="auto"),
+            SeatConfig(seat_id="s3", display_name="Gemini", provider="gemini", model="gemini-2.5-pro", stance_id="auto"),
+            SeatConfig(seat_id="s4", display_name="DeepSeek-R1", provider="deepseek", model="deepseek-reasoner", stance_id="auto"),
+        ],
+    )
+    events = [ev async for ev in run_deliberation_stream(req, storage)]
+    init_ev = events[0]
+    assert init_ev["type"] == "session_init"
+    assert init_ev["roles_auto_assigned"] is True
+    seats = init_ev["seats"]
+    stance_ids = [s["stance_id"] for s in seats]
+    assert len(set(stance_ids)) == 4
+    assert all(s["stance_id"] != "auto" for s in seats)
+    assert all(bool(s.get("role_reason")) for s in seats)
+    assert any(ev["type"] == "roles_assigned" for ev in events)

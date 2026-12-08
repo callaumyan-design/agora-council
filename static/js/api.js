@@ -58,6 +58,15 @@ export async function testProvider(payload) {
   return res.json();
 }
 
+export async function pickLocalFile(title = "选择本地 AI 应用或 CLI 可执行文件") {
+  const res = await fetch("/api/system/pick-file", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+  return res.json();
+}
+
 export async function fetchSessions() {
   const res = await fetch("/api/sessions");
   if (!res.ok) throw new Error("无法读取历史档案");

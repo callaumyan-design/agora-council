@@ -25,11 +25,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          pytest -q
-      - name: Go tests
-        run: go test -v ./internal/server/...
+          pytest -v
+      - name: Go vet & tests
+        run: |
+          go vet ./...
+          go test -v ./internal/server/...
 
-  build:
+  build-windows:
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -42,10 +44,70 @@ jobs:
           go-version: "1.24"
       - name: Install zip
         run: sudo apt-get update && sudo apt-get install -y zip
-      - name: Build Windows .exe
+      - name: Build Windows native WebView2 desktop app (.exe)
         run: bash build_exe.sh
-      - name: Build macOS .app
+      - name: Verify Windows PE GUI subsystem (no CMD console)
+        run: |
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          data = Path("dist/AgoraCouncil.exe").read_bytes()
+          assert data[:2] == b"MZ", "Not a PE binary"
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe_off:pe_off+4] == b"PE\x00\x00"
+          opt_off = pe_off + 24
+          subsystem = struct.unpack_from("<H", data, opt_off + 68)[0]
+          print(f"PE Subsystem = {subsystem} (expected 2 = IMAGE_SUBSYSTEM_WINDOWS_GUI)")
+          assert subsystem == 2, f"Expected GUI subsystem (2), got {subsystem}"
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-artifacts
+          path: |
+            dist/AgoraCouncil.exe
+            dist/AgoraCouncil-Windows-x64.zip
+
+  build-macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build macOS native WKWebView universal app (.app)
+        env:
+          SKIP_WINDOWS_BUILD: "1"
         run: bash build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-artifacts
+          path: |
+            dist/AgoraCouncil-macOS.zip
+            dist/agoracouncil-macos-arm64
+            dist/agoracouncil-macos-intel
+
+  release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-artifacts
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-artifacts
+          path: dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum AgoraCouncil.exe AgoraCouncil-Windows-x64.zip AgoraCouncil-macOS.zip agoracouncil-macos-arm64 agoracouncil-macos-intel > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agora-council-binaries
@@ -55,13 +117,16 @@ jobs:
             dist/AgoraCouncil-macOS.zip
             dist/agoracouncil-macos-arm64
             dist/agoracouncil-macos-intel
+            dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             dist/AgoraCouncil.exe
             dist/AgoraCouncil-Windows-x64.zip
             dist/AgoraCouncil-macOS.zip
             dist/agoracouncil-macos-arm64
             dist/agoracouncil-macos-intel
+            dist/SHA256SUMS.txt

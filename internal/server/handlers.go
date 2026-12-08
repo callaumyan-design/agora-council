@@ -7,9 +7,14 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
+
+type AppOptions struct {
+	DesktopApp bool
+}
 
 type AppServer struct {
 	Storage      *Storage
@@ -17,9 +22,14 @@ type AppServer struct {
 	Relay        *ManualRelayBroker
 	StaticFS     fs.FS
 	BridgeScript string
+	DesktopApp   bool
 }
 
 func NewAppServer(storage *Storage, staticRoot fs.FS, bridgeScript string) http.Handler {
+	return NewAppServerWithOptions(storage, staticRoot, bridgeScript, AppOptions{})
+}
+
+func NewAppServerWithOptions(storage *Storage, staticRoot fs.FS, bridgeScript string, opts AppOptions) http.Handler {
 	subStatic, err := fs.Sub(staticRoot, "static")
 	if err != nil {
 		subStatic = staticRoot
@@ -30,12 +40,14 @@ func NewAppServer(storage *Storage, staticRoot fs.FS, bridgeScript string) http.
 		Relay:        NewManualRelayBroker(),
 		StaticFS:     subStatic,
 		BridgeScript: bridgeScript,
+		DesktopApp:   opts.DesktopApp,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", srv.handleHealth)
 	mux.HandleFunc("/api/catalog", srv.handleCatalog)
 	mux.HandleFunc("/api/settings", srv.handleSettings)
+	mux.HandleFunc("/api/system/pick-file", srv.handlePickFile)
 	mux.HandleFunc("/api/subscription/status", srv.handleSubscriptionStatus)
 	mux.HandleFunc("/api/subscription/test", srv.handleSubscriptionTest)
 	mux.HandleFunc("/api/providers/test", srv.handleProviderTest)
@@ -49,6 +61,10 @@ func NewAppServer(storage *Storage, staticRoot fs.FS, bridgeScript string) http.
 	mux.HandleFunc("/api/sessions", srv.handleSessionsList)
 	mux.HandleFunc("/api/sessions/", srv.handleSessionDetailOrAction)
 	mux.HandleFunc("/api/download/AgoraCouncil.exe", func(w http.ResponseWriter, r *http.Request) {
+		if runtime.GOOS != "windows" {
+			http.NotFound(w, r)
+			return
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			http.NotFound(w, r)
@@ -78,11 +94,31 @@ func NewAppServer(storage *Storage, staticRoot fs.FS, bridgeScript string) http.
 	return withCORS(mux)
 }
 
+func isAllowedOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	if os.Getenv("AGORA_CORS_ORIGINS") == "*" {
+		return true
+	}
+	low := strings.ToLower(origin)
+	return strings.HasPrefix(low, "http://127.0.0.1") ||
+		strings.HasPrefix(low, "http://localhost") ||
+		strings.HasPrefix(low, "https://127.0.0.1") ||
+		strings.HasPrefix(low, "https://localhost")
+}
+
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		if os.Getenv("AGORA_CORS_ORIGINS") == "*" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if isAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bridge-Token")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -103,9 +139,41 @@ func (a *AppServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"status":                "ok",
 		"version":               Version,
 		"standalone_exe":        true,
+		"desktop_app":           a.DesktopApp,
 		"effective_live_mode":   pub["effective_live_mode"],
 		"any_live_provider":     pub["any_live_provider"],
 		"active_bridge_workers": len(a.Bridge.ActiveWorkers()),
+	})
+}
+
+func (a *AppServer) handlePickFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Title string `json:"title"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	picked, cancelled, err := PickLocalExecutableFile(body.Title)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          false,
+			"unsupported": true,
+			"detail":      err.Error(),
+		})
+		return
+	}
+	if cancelled || strings.TrimSpace(picked) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        false,
+			"cancelled": true,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"path": picked,
 	})
 }
 

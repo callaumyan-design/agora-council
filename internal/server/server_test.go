@@ -59,7 +59,7 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 
-	// 1. Embedded index.html
+	// 1. Embedded index.html & health v2.2.0
 	resIdx, err := http.Get(ts.URL + "/")
 	if err != nil || resIdx.StatusCode != 200 {
 		t.Fatalf("index page failed: %v", err)
@@ -69,6 +69,27 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	if !strings.Contains(string(idxBytes), "枢机 · Agora") {
 		t.Fatalf("embedded index.html missing expected title")
 	}
+
+	resHealth, err := http.Get(ts.URL + "/api/health")
+	if err != nil || resHealth.StatusCode != 200 {
+		t.Fatalf("health failed: %v", err)
+	}
+	var healthObj map[string]any
+	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
+	resHealth.Body.Close()
+	if healthObj["version"] != "2.2.0" {
+		t.Fatalf("expected version 2.2.0, got %v", healthObj["version"])
+	}
+	if _, ok := healthObj["desktop_app"]; !ok {
+		t.Fatalf("health response missing desktop_app field")
+	}
+
+	// Verify GET /api/system/pick-file rejects non-POST with 405
+	resPickGet, err := http.Get(ts.URL + "/api/system/pick-file")
+	if err != nil || resPickGet.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/system/pick-file, got %v", resPickGet)
+	}
+	resPickGet.Body.Close()
 
 	// 2. Masked API key safety
 	secret := "sk-win-exe-secret-8899"
@@ -87,12 +108,13 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 		t.Fatalf("plaintext secret leaked in settings response!")
 	}
 
-	// 3. Full 5-phase SSE Deliberation Stream
+	// 3. Full 5-phase SSE Deliberation Stream with Auto Role Assignment
 	delibBody, _ := json.Marshal(map[string]any{
-		"question":        "初创公司应该优先切入私有化大客户，还是坚持公有云 PLG 订阅？",
-		"context":         "9人团队，14个月现金流",
-		"mode":            "deep_debate",
-		"rebuttal_rounds": 2,
+		"question":          "初创公司应该优先切入私有化大客户，还是坚持公有云 PLG 订阅？",
+		"context":           "9人团队，14个月现金流",
+		"mode":              "deep_debate",
+		"rebuttal_rounds":   2,
+		"auto_assign_roles": true,
 	})
 	resStream, err := http.Post(ts.URL+"/api/deliberate/stream", "application/json", bytes.NewReader(delibBody))
 	if err != nil || resStream.StatusCode != 200 {
@@ -101,7 +123,7 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	streamBytes, _ := io.ReadAll(resStream.Body)
 	resStream.Body.Close()
 	streamTxt := string(streamBytes)
-	if !strings.Contains(streamTxt, `"type":"synthesis_ready"`) || !strings.Contains(streamTxt, "data: [DONE]") {
+	if !strings.Contains(streamTxt, `"type":"roles_assigned"`) || !strings.Contains(streamTxt, `"type":"synthesis_ready"`) || !strings.Contains(streamTxt, "data: [DONE]") {
 		t.Fatalf("SSE stream incomplete: %s", streamTxt[:min(400, len(streamTxt))])
 	}
 

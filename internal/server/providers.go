@@ -171,7 +171,13 @@ func DetectLocalSubscriptions(cliPaths map[string]string) map[string]map[string]
 		ver := ""
 		if bin != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			cmd := exec.CommandContext(ctx, bin, "--version")
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" && (strings.HasSuffix(strings.ToLower(bin), ".cmd") || strings.HasSuffix(strings.ToLower(bin), ".bat")) {
+				cmd = exec.CommandContext(ctx, "cmd.exe", "/d", "/s", "/c", bin, "--version")
+			} else {
+				cmd = exec.CommandContext(ctx, bin, "--version")
+			}
+			hideSubprocessWindow(cmd)
 			cmd.Env = filteredSubscriptionEnv(subID)
 			b, _ := cmd.CombinedOutput()
 			cancel()
@@ -318,6 +324,7 @@ func execStreamingSubprocess(
 	} else {
 		cmd = exec.CommandContext(cctx, bin, args...)
 	}
+	hideSubprocessWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(stdinText)

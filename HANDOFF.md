@@ -1,6 +1,6 @@
 # 枢机 · Agora Council — 项目交接文档 (HANDOFF)
 
-> 版本：v2.1.0 ｜ 协议：MIT ｜ 交接日期：2026-12-07
+> 版本：v2.2.0 ｜ 协议：MIT ｜ 更新日期：2026-12-08
 
 本文档面向接手维护/二次开发的工程师，帮助你 30 分钟内理解架构、跑通构建、找到关键代码。终端用户使用说明请看 [README.md](README.md)。
 
@@ -21,7 +21,7 @@
 | 实现 | 位置 | 用途 |
 |---|---|---|
 | Python 版（FastAPI + SSE） | `agora/` | 源码运行、开发调试、CLI、MCP |
-| Go 原生版（纯标准库） | `cmd/agoracouncil/`, `internal/server/`, `embed_assets.go` | 编译为单文件 Windows `.exe` / macOS `.app`，内嵌前端 |
+| Go 原生桌面版（WebView2 / WKWebView） | `cmd/agoracouncil/`, `internal/server/`, `embed_assets.go` | 编译为单文件独立桌面应用（Windows `.exe` 无黑框、macOS `.app` 原生窗口），内嵌前端与系统文件选择框 |
 
 两者共用 `static/` 前端与 `bridge/agora_local_bridge.py`，REST/SSE 接口保持一致。**修改接口或协议时，两边都要同步改**，并各自跑测试。
 
@@ -43,12 +43,12 @@ agora/
 static/            原生 HTML/CSS/JS 前端（index.html, css/index.css, js/*）
 bridge/            单文件远程桥接脚本（在用户自己电脑上运行）
 internal/server/   Go 版引擎/打分/供应商/存储/MCP/HTTP 处理
-cmd/agoracouncil/  Go 主程序（自动选端口、自动开浏览器、--mcp 模式、macOS PATH 补全）
-packaging/         纯 Python 生成 macOS AppIcon.icns
-tests/             pytest 测试（API、引擎、打分、订阅、打包产物校验）
-build_exe.sh       交叉编译 Windows x64 .exe + zip
-build_mac.sh       交叉编译 macOS arm64 + x86_64，组装通用 .app + zip
-.github/workflows/release.yml  CI：测试；推送 v* 标签自动构建并发布 Release
+cmd/agoracouncil/  Go 桌面主程序（Windows WebView2 / macOS WKWebView 独立窗口、--web、--mcp）
+packaging/         纯 Python 生成 macOS AppIcon.icns 与 Windows AgoraCouncil.ico / winres.json
+tests/             pytest 测试（API、引擎、自动职责分配、打分、订阅）
+build_exe.sh       编译 Windows x64 GUI .exe (-H=windowsgui) + 图标资源 + zip
+build_mac.sh       编译 macOS arm64 + x86_64（macOS 下启用 CGO 原生 WKWebView），组装通用 .app + zip
+.github/workflows/release.yml  多平台 CI：Ubuntu 测试 + Windows/macOS 原生桌面构建 + 自动发布 Release & SHA256SUMS
 ```
 
 ## 4. 本地开发
@@ -76,7 +76,7 @@ bash build_mac.sh   # → dist/AgoraCouncil-macOS.zip（通用 .app）, dist/ago
 
 发布新版本（推荐走 CI）：
 ```bash
-# 同步修改版本号：pyproject.toml、build_mac.sh 中 Info.plist 的 CFBundleVersion
+# 同步修改版本号：pyproject.toml、agora/__init__.py、internal/server/types.go、build_mac.sh
 git tag -a v2.2.0 -m "v2.2.0" && git push origin v2.2.0
 ```
 GitHub Actions 会自动测试、编译并把安装包挂到对应 Release。

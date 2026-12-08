@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -9,6 +10,236 @@ import (
 	"sync"
 	"time"
 )
+
+var coreAutoStances = []string{
+	"first_principles",
+	"devils_advocate",
+	"pragmatic_operator",
+	"long_term_strategist",
+	"quant_risk",
+	"user_humanist",
+}
+
+func domainStanceOrder(question, ctxText string) ([]string, string) {
+	blob := strings.ToLower(question + " " + ctxText)
+	score := func(kws ...string) int {
+		n := 0
+		for _, kw := range kws {
+			if strings.Contains(blob, kw) {
+				n++
+			}
+		}
+		return n
+	}
+	tech := score("架构", "数据库", "微服务", "性能", "系统", "技术", "代码", "部署", "ai", "模型", "开源", "rust", "go", "postgres", "tidb", "api")
+	biz := score("战略", "商业", "saas", "客户", "增长", "市场", "定价", "融资", "营收", "plg", "私有化", "商业化", "竞争")
+	fin := score("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力")
+	people := score("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙")
+
+	best := "biz"
+	bestVal := biz
+	if tech > bestVal {
+		best = "tech"
+		bestVal = tech
+	}
+	if fin > bestVal {
+		best = "fin"
+		bestVal = fin
+	}
+	if people > bestVal {
+		best = "people"
+		bestVal = people
+	}
+
+	switch best {
+	case "tech":
+		return []string{"first_principles", "pragmatic_operator", "devils_advocate", "quant_risk", "long_term_strategist", "user_humanist"}, "技术与架构议题"
+	case "fin":
+		return []string{"quant_risk", "devils_advocate", "first_principles", "long_term_strategist", "pragmatic_operator", "user_humanist"}, "预算与风险赔率议题"
+	case "people":
+		return []string{"user_humanist", "first_principles", "devils_advocate", "pragmatic_operator", "long_term_strategist", "quant_risk"}, "产品、组织与个人抉择议题"
+	default:
+		return []string{"long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "user_humanist", "first_principles"}, "商业战略与路径抉择议题"
+	}
+}
+
+func modelPreferredStances(s SeatConfig) []string {
+	m := strings.ToLower(s.Model + " " + s.Provider + " " + s.DisplayName)
+	switch {
+	case strings.Contains(m, "deepseek-reasoner") || strings.Contains(m, "deepseek-r1") || strings.Contains(m, "o1") || strings.Contains(m, "o3"):
+		return []string{"quant_risk", "first_principles"}
+	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
+		return []string{"devils_advocate", "user_humanist"}
+	case strings.Contains(m, "gemini") || strings.Contains(m, "antigravity"):
+		return []string{"long_term_strategist", "first_principles"}
+	case strings.Contains(m, "codex") || strings.Contains(m, "chatgpt") || strings.Contains(m, "openai") || strings.Contains(m, "gpt"):
+		return []string{"first_principles", "pragmatic_operator"}
+	case strings.Contains(m, "qwen") || strings.Contains(m, "kimi") || strings.Contains(m, "glm") || strings.Contains(m, "ollama"):
+		return []string{"pragmatic_operator", "quant_risk"}
+	default:
+		return nil
+	}
+}
+
+// AutoAssignSeatRoles assigns distinct, complementary, domain-aware roles to seats when auto-assignment is requested.
+func AutoAssignSeatRoles(
+	ctx context.Context,
+	seats []SeatConfig,
+	question, ctxText, mode string,
+	endpoints map[string]ResolvedEndpoint,
+	bridge *BridgeHub,
+	forceAll bool,
+) ([]SeatConfig, bool) {
+	if mode == "red_blue" {
+		rbOrder := []string{"blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"}
+		for i := range seats {
+			rk := rbOrder[i%len(rbOrder)]
+			st := CognitiveStances[rk]
+			seats[i].StanceID = rk
+			seats[i].StanceName = st.Name
+			seats[i].StancePrompt = st.Prompt
+			seats[i].RoleReason = "红蓝军对抗协议自动分派：" + st.Short
+		}
+		return seats, true
+	}
+
+	needAssign := forceAll
+	for _, s := range seats {
+		if s.StanceID == "" || s.StanceID == "auto" {
+			needAssign = true
+			break
+		}
+	}
+	if !needAssign {
+		return seats, false
+	}
+
+	domainOrder, domainLabel := domainStanceOrder(question, ctxText)
+	used := map[string]bool{}
+	if !forceAll {
+		for _, s := range seats {
+			if s.StanceID != "" && s.StanceID != "auto" {
+				used[s.StanceID] = true
+			}
+		}
+	}
+
+	pickNext := func(prefs []string) string {
+		for _, p := range prefs {
+			if !used[p] {
+				used[p] = true
+				return p
+			}
+		}
+		for _, d := range domainOrder {
+			if !used[d] {
+				used[d] = true
+				return d
+			}
+		}
+		for _, c := range coreAutoStances {
+			if !used[c] {
+				used[c] = true
+				return c
+			}
+		}
+		return domainOrder[0]
+	}
+
+	for i := range seats {
+		if !forceAll && seats[i].StanceID != "" && seats[i].StanceID != "auto" {
+			continue
+		}
+		picked := pickNext(modelPreferredStances(seats[i]))
+		st := CognitiveStances[picked]
+		seats[i].StanceID = picked
+		seats[i].StanceName = st.Name
+		seats[i].StancePrompt = st.Prompt
+		seats[i].RoleReason = fmt.Sprintf("针对%s自动匹配：%s", domainLabel, st.Short)
+	}
+
+	// Optional fast live LLM coordinator upgrade (never blocks on manual_relay, strict 15s timeout)
+	var coordEP *ResolvedEndpoint
+	for _, s := range seats {
+		ep, ok := endpoints[s.SeatID]
+		if ok && ep.Provider != "demo" && ep.Provider != "manual_relay" {
+			cp := ep
+			coordEP = &cp
+			break
+		}
+	}
+	if coordEP != nil {
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+
+		var seatDesc []string
+		for _, s := range seats {
+			seatDesc = append(seatDesc, fmt.Sprintf("- %s: %s (%s)", s.SeatID, s.DisplayName, s.Model))
+		}
+		sysP := "你是多模型决策议事厅的职责协调官。请根据用户的具体议题，为每位参会 AI 分配互不重叠、互补的核心思辨职责。必须仅输出严格 JSON 对象，不要附加解释。"
+		usrP := fmt.Sprintf(
+			"【用户议题】%s\n【背景约束】%s\n【参会席位】\n%s\n\n可选 stance_id 仅限：%s\n请输出 JSON，格式如下：\n{\"seat_1\":{\"stance_id\":\"first_principles\",\"role_title\":\"4-10字针对本议题的职责名\",\"focus\":\"一句话具体负责什么\"}}",
+			question, ctxText, strings.Join(seatDesc, "\n"), strings.Join(coreAutoStances, ", "),
+		)
+		res := CallLiveModel(cctx, *coordEP, sysP, usrP, 0.2, 450, nil, bridge)
+		if res.Error == "" && strings.TrimSpace(res.Content) != "" {
+			if parsed := parseRoleAssignmentJSON(res.Content); len(parsed) > 0 {
+				usedLive := map[string]bool{}
+				for i := range seats {
+					entry, ok := parsed[seats[i].SeatID]
+					if !ok {
+						continue
+					}
+					stID := strings.TrimSpace(entry.StanceID)
+					stMeta, valid := CognitiveStances[stID]
+					if !valid || usedLive[stID] {
+						continue
+					}
+					usedLive[stID] = true
+					seats[i].StanceID = stID
+					title := strings.TrimSpace(entry.RoleTitle)
+					if title != "" && len([]rune(title)) <= 18 {
+						seats[i].StanceName = title
+					} else {
+						seats[i].StanceName = stMeta.Name
+					}
+					focus := strings.TrimSpace(entry.Focus)
+					if focus != "" {
+						seats[i].RoleReason = focus
+						seats[i].StancePrompt = fmt.Sprintf("【本议题专属职责】%s\n%s", focus, stMeta.Prompt)
+					} else {
+						seats[i].StancePrompt = stMeta.Prompt
+					}
+				}
+			}
+		}
+	}
+
+	return seats, true
+}
+
+type roleAssignEntry struct {
+	StanceID  string `json:"stance_id"`
+	RoleTitle string `json:"role_title"`
+	Focus     string `json:"focus"`
+}
+
+func parseRoleAssignmentJSON(raw string) map[string]roleAssignEntry {
+	cleaned, _ := StripReasoningBlocks(raw)
+	if cleaned == "" {
+		cleaned = raw
+	}
+	start := strings.Index(cleaned, "{")
+	end := strings.LastIndex(cleaned, "}")
+	if start == -1 || end <= start {
+		return nil
+	}
+	var out map[string]roleAssignEntry
+	if err := json.Unmarshal([]byte(cleaned[start:end+1]), &out); err != nil {
+		return nil
+	}
+	return out
+}
 
 func prepareSeats(req DeliberationRequest, snap StoredSettings) []SeatConfig {
 	var seats []SeatConfig
@@ -181,6 +412,8 @@ func RunDeliberation(
 		effCtx = strings.TrimSpace(lineage + "\n" + effCtx)
 	}
 
+	seats, rolesAutoAssigned := AutoAssignSeatRoles(ctx, seats, req.Question, effCtx, req.Mode, endpoints, bridge, req.AutoAssignRoles)
+
 	sess := storage.CreateSession(req.Question, effCtx, req.Mode, anyLive, seats, req.ParentSessionID)
 	sessionID := asString(sess["session_id"])
 
@@ -218,7 +451,14 @@ func RunDeliberation(
 	safeEmit(map[string]any{
 		"type": "session_init", "session_id": sessionID, "live_mode": anyLive,
 		"mode": req.Mode, "rebuttal_rounds": rebRounds, "phases": phases, "seats": seats,
+		"roles_auto_assigned": rolesAutoAssigned,
 	})
+	if rolesAutoAssigned {
+		safeEmit(map[string]any{
+			"type":  "roles_assigned",
+			"seats": seats,
+		})
+	}
 
 	totalTokens := 0
 	totalCalls := 0

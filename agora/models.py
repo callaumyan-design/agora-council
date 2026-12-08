@@ -25,6 +25,7 @@ class SeatConfig(BaseModel):
     stance_id: str = Field(default="first_principles", description="Cognitive stance / thinking lens ID")
     stance_name: str = Field(default="第一性原理架构师", description="Display name of cognitive lens")
     stance_prompt: str = Field(default="", description="Specific cognitive lens instructions")
+    role_reason: str = Field(default="", description="Why this AI was assigned this responsibility")
     temperature: float = Field(default=0.6, ge=0.0, le=1.5)
 
 
@@ -35,6 +36,7 @@ class DeliberationRequest(BaseModel):
     context: str = Field(default="", max_length=20000, description="Optional constraints, background facts, budget, risk appetite")
     mode: DeliberationMode = Field(default=DeliberationMode.DEEP_DEBATE)
     rebuttal_rounds: int = Field(default=2, ge=1, le=3, description="Number of adversarial rebuttal rounds in deep_debate/red_blue")
+    auto_assign_roles: bool = Field(default=False, description="Automatically assign complementary roles to each participating AI")
     seats: Optional[List[SeatConfig]] = Field(default=None, description="Custom council seats; uses saved/default lineup if omitted")
     arbiter_provider: Optional[str] = Field(default=None)
     arbiter_model: Optional[str] = Field(default=None)

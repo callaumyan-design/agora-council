@@ -1,6 +1,6 @@
 package server
 
-const Version = "2.1.0"
+const Version = "2.2.0"
 
 var Aliases = []string{"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"}
 
@@ -30,6 +30,7 @@ type SeatConfig struct {
 	StanceID          string  `json:"stance_id"`
 	StanceName        string  `json:"stance_name"`
 	StancePrompt      string  `json:"stance_prompt"`
+	RoleReason        string  `json:"role_reason,omitempty"`
 	Temperature       float64 `json:"temperature"`
 	EffectiveProvider string  `json:"effective_provider,omitempty"`
 	EffectiveModel    string  `json:"effective_model,omitempty"`
@@ -49,6 +50,7 @@ type DeliberationRequest struct {
 	Context         string       `json:"context"`
 	Mode            string       `json:"mode"`
 	RebuttalRounds  int          `json:"rebuttal_rounds"`
+	AutoAssignRoles bool         `json:"auto_assign_roles"`
 	Seats           []SeatConfig `json:"seats"`
 	ArbiterProvider string       `json:"arbiter_provider"`
 	ArbiterModel    string       `json:"arbiter_model"`
@@ -254,6 +256,16 @@ func GetLineupTemplates() []LineupTemplate {
 				{SeatID: "seat_2", DisplayName: "通义千问 Qwen-Max", Provider: "qwen", Model: "qwen-max", StanceID: "pragmatic_operator", StanceName: CognitiveStances["pragmatic_operator"].Name, StancePrompt: CognitiveStances["pragmatic_operator"].Prompt, Temperature: 0.6},
 				{SeatID: "seat_3", DisplayName: "Kimi K2", Provider: "moonshot", Model: "kimi-k2-0711-preview", StanceID: "devils_advocate", StanceName: CognitiveStances["devils_advocate"].Name, StancePrompt: CognitiveStances["devils_advocate"].Prompt, Temperature: 0.65},
 				{SeatID: "seat_4", DisplayName: "智谱 GLM-4-Plus", Provider: "zhipu", Model: "glm-4-plus", StanceID: "quant_risk", StanceName: CognitiveStances["quant_risk"].Name, StancePrompt: CognitiveStances["quant_risk"].Prompt, Temperature: 0.55},
+			},
+		},
+		{
+			ID: "siliconflow_hub", Name: "硅基流动单钥异构席位 (仅需 1 个 SiliconFlow Key)",
+			Description: "国内单 Key 聚合方案：同时调度 DeepSeek-R1、DeepSeek-V3、Qwen-72B 与 GLM-4 展开辩论。",
+			Seats: []SeatConfig{
+				{SeatID: "seat_1", DisplayName: "DeepSeek-R1 (SF)", Provider: "siliconflow", Model: "deepseek-ai/DeepSeek-R1", StanceID: "first_principles", StanceName: CognitiveStances["first_principles"].Name, StancePrompt: CognitiveStances["first_principles"].Prompt, Temperature: 0.6},
+				{SeatID: "seat_2", DisplayName: "Qwen2.5-72B (SF)", Provider: "siliconflow", Model: "Qwen/Qwen2.5-72B-Instruct", StanceID: "devils_advocate", StanceName: CognitiveStances["devils_advocate"].Name, StancePrompt: CognitiveStances["devils_advocate"].Prompt, Temperature: 0.65},
+				{SeatID: "seat_3", DisplayName: "DeepSeek-V3 (SF)", Provider: "siliconflow", Model: "deepseek-ai/DeepSeek-V3", StanceID: "pragmatic_operator", StanceName: CognitiveStances["pragmatic_operator"].Name, StancePrompt: CognitiveStances["pragmatic_operator"].Prompt, Temperature: 0.6},
+				{SeatID: "seat_4", DisplayName: "GLM-4 (SF)", Provider: "siliconflow", Model: "THUDM/glm-4-9b-chat", StanceID: "quant_risk", StanceName: CognitiveStances["quant_risk"].Name, StancePrompt: CognitiveStances["quant_risk"].Prompt, Temperature: 0.55},
 			},
 		},
 	}

@@ -6,6 +6,8 @@ import asyncio
 import io
 import json
 import os
+from pathlib import Path
+import sys
 import zipfile
 import pytest
 from fastapi.testclient import TestClient
@@ -26,10 +28,21 @@ async def test_local_subscription_cli_adapters_and_env_stripping(tmp_path, monke
     fake_bin_dir = tmp_path / "bin"
     fake_bin_dir.mkdir()
 
+    def _make_fake_cli(name: str, py_body: str) -> Path:
+        if sys.platform == "win32":
+            py_file = fake_bin_dir / f"{name}_impl.py"
+            py_file.write_text(py_body, encoding="utf-8")
+            cmd_file = fake_bin_dir / f"{name}.cmd"
+            cmd_file.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+            return cmd_file
+        script = fake_bin_dir / name
+        script.write_text("#!/usr/bin/env python3\n" + py_body, encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
     # 1. Fake `codex` checking OPENAI_API_KEY was stripped and stdin received
-    codex_script = fake_bin_dir / "codex"
-    codex_script.write_text(
-        "#!/usr/bin/env python3\n"
+    codex_script = _make_fake_cli(
+        "codex",
         "import os, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('codex-cli 1.4.0')\n"
@@ -37,14 +50,11 @@ async def test_local_subscription_cli_adapters_and_env_stripping(tmp_path, monke
         "assert 'OPENAI_API_KEY' not in os.environ, 'OPENAI_API_KEY should be stripped!'\n"
         "data = sys.stdin.read()\n"
         "print('CODEX_SUB_OK:' + str(len(data)))\n",
-        encoding="utf-8",
     )
-    codex_script.chmod(0o755)
 
     # 2. Fake `claude` supporting stream-json NDJSON
-    claude_script = fake_bin_dir / "claude"
-    claude_script.write_text(
-        "#!/usr/bin/env python3\n"
+    claude_script = _make_fake_cli(
+        "claude",
         "import json, os, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('claude-code 2.1.0')\n"
@@ -53,23 +63,18 @@ async def test_local_subscription_cli_adapters_and_env_stripping(tmp_path, monke
         "_ = sys.stdin.read()\n"
         "print(json.dumps({'type': 'content_block_delta', 'delta': {'text': 'CLAUDE_SUB_'}}))\n"
         "print(json.dumps({'type': 'result', 'result': 'CLAUDE_SUB_STREAM_OK'}))\n",
-        encoding="utf-8",
     )
-    claude_script.chmod(0o755)
 
     # 3. Fake `agy` supporting -p --output-format text
-    agy_script = fake_bin_dir / "agy"
-    agy_script.write_text(
-        "#!/usr/bin/env python3\n"
+    agy_script = _make_fake_cli(
+        "agy",
         "import os, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('agy 1.5.16')\n"
         "    sys.exit(0)\n"
         "assert 'GEMINI_API_KEY' not in os.environ\n"
         "print('AGY_SUB_OK')\n",
-        encoding="utf-8",
     )
-    agy_script.chmod(0o755)
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak-to-codex-sub")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
@@ -202,6 +207,7 @@ async def test_manual_desktop_relay_deliberation(tmp_path):
 async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
     """Verify MCP server tools and 1-click portable .zip download route."""
     storage = AgoraStorage(db_path=tmp_path / "mcp.db")
+    storage.update_settings({"force_demo_mode": True})
     assert len(MCP_TOOLS) == 4
 
     status_txt = await _handle_tool_call("agora_status", {}, storage)
@@ -238,6 +244,19 @@ async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
         assert "agora-council/bridge/agora_local_bridge.py" in names
         assert "agora-council/agora/local_cli.py" in names
 
+
+_DIST_DIR = Path(__file__).resolve().parent.parent / "dist"
+
+
+@pytest.mark.skipif(
+    not (_DIST_DIR / "AgoraCouncil.exe").exists() or not (_DIST_DIR / "AgoraCouncil-macOS.zip").exists(),
+    reason="Prebuilt dist/ binaries not present in clean checkout",
+)
+def test_built_distribution_download_routes(tmp_path):
+    """Verify compiled Windows & macOS desktop bundles when dist/ artifacts are built."""
+    app = create_app(db_path=tmp_path / "dist_api.db")
+    client = TestClient(app)
+
     r_exe = client.get("/api/download/AgoraCouncil.exe")
     assert r_exe.status_code == 200
     assert r_exe.content[:2] == b"MZ"
@@ -255,13 +274,10 @@ async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
         assert "AgoraCouncil.app/Contents/MacOS/AgoraCouncil" in mnames
         assert "AgoraCouncil.app/Contents/MacOS/agoracouncil-darwin-arm64" in mnames
         assert "AgoraCouncil.app/Contents/MacOS/agoracouncil-darwin-amd64" in mnames
-        # Verify Apple icns magic header
         assert mzf.read("AgoraCouncil.app/Contents/Resources/AppIcon.icns")[:4] == b"icns"
-        # Verify Unix executable bit (0755) is preserved inside zip so Finder launches without chmod errors
         launcher_mode = (mzf.getinfo("AgoraCouncil.app/Contents/MacOS/AgoraCouncil").external_attr >> 16) & 0o111
         assert launcher_mode == 0o111
 
-    # Verify raw Mach-O 64-bit magic bytes (0xFEEDFACF little-endian -> \xcf\xfa\xed\xfe)
     r_arm64 = client.get("/api/download/agoracouncil-macos-arm64")
     assert r_arm64.status_code == 200
     assert r_arm64.content[:4] == b"\xcf\xfa\xed\xfe"

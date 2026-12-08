@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>枢机 · Agora Council — 多模型协同思辨与最优决策系统（支持本机订阅 + API）</title>
+  <title>枢机 · Agora Council</title>
   <meta
     name="description"
-    content="汇聚本机 ChatGPT Plus/Pro、Claude Pro/Max、Google Antigravity 订阅与主流大模型 API，开展独立盲评立论、匿名交叉质询、多轮红蓝交锋与博达计数表决，锻造共同最优解。"
+    content="多模型协同思辨、匿名交叉质询、多轮博弈与最优决策工作台。"
   />
   <link
     rel="icon"
@@ -16,167 +16,171 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Left Decision Archive Rail -->
-    <aside id="archive-rail" class="archive-rail" aria-label="历史决策档案栏">
+    <!-- Left Navigation & Decision Archive Rail -->
+    <aside id="archive-rail" class="archive-rail" aria-label="导航与历史决策">
       <div class="brand-block">
         <div class="brand-identity">
           <div class="brand-seal" aria-hidden="true">枢</div>
           <div>
             <div class="brand-title">枢机 · Agora</div>
-            <div class="brand-sub">订阅 + API 多模型思辨院</div>
+            <div class="brand-sub">多模型协同思辨院</div>
           </div>
         </div>
       </div>
 
-      <button id="btn-new-session" type="button" class="btn-new-deliberation">
-        <span>＋</span>
-        <span>发起新决策议题</span>
-      </button>
+      <div class="rail-nav-group">
+        <button id="btn-new-session" type="button" class="btn-new-deliberation">
+          <span>＋</span>
+          <span>发起新讨论</span>
+        </button>
 
-      <div class="rail-section-label">决策档案记录</div>
+        <button id="btn-open-settings" type="button" class="rail-nav-item">
+          <span class="rail-nav-left">
+            <span aria-hidden="true">⚙</span>
+            <span>模型与连接设置</span>
+          </span>
+          <span id="rail-conn-badge" class="rail-badge">0</span>
+        </button>
+      </div>
+
+      <div class="rail-section-label">历史决策</div>
       <nav id="session-list" class="session-list" aria-label="历史会话列表"></nav>
 
       <div class="rail-footer">
-        <button id="btn-open-settings" type="button" class="rail-action-btn">
-          <span>订阅与模型</span>
-        </button>
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
         </button>
+        <span id="app-version-tag" class="rail-version">v2.2.0</span>
       </div>
     </aside>
 
-    <!-- Main Deliberation Studio -->
+    <!-- Main Workspace -->
     <div class="workspace-main">
       <header class="workspace-topbar">
         <div class="topbar-left">
-          <button id="btn-mobile-rail" type="button" class="mobile-rail-toggle" aria-label="展开历史侧栏">
-            档案
+          <button id="btn-mobile-rail" type="button" class="mobile-rail-toggle" aria-label="展开侧栏">
+            菜单
           </button>
-          <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击接入本机 GPT/Claude/Antigravity 订阅或 API 密钥">
+          <button id="btn-back-compose" type="button" class="btn-secondary" hidden>
+            ← 返回议事台
+          </button>
+          <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击打开模型与连接设置页面">
             <span id="engine-status-dot" class="status-dot"></span>
-            <span id="engine-status-text">正在检测本机订阅与模型网关…</span>
+            <span id="engine-status-text">正在检测本机应用与模型…</span>
           </button>
         </div>
 
         <div class="topbar-actions">
-          <a id="link-download-win-exe" class="btn-primary" style="padding: 6px 12px; font-size: 12.5px; text-decoration: none;" href="/api/download/AgoraCouncil.exe" download="AgoraCouncil.exe" title="Windows 10/11 独立单文件版，无需安装 Python，双击即用">
-            ⬇ Windows 版 (.exe)
-          </a>
-          <a id="link-download-mac-app" class="btn-primary" style="padding: 6px 12px; font-size: 12.5px; text-decoration: none;" href="/api/download/AgoraCouncil-macOS.zip" download="AgoraCouncil-macOS.zip" title="macOS 原生 .app 应用包（同时原生支持 Apple Silicon M1~M4 与 Intel 芯片），免安装环境">
-            ⬇ macOS 版 (.app)
-          </a>
-          <a id="link-download-local-zip" class="btn-secondary" href="/api/download/portable.zip" download title="下载跨平台 Python 源码包">
-            源码包 (.zip)
-          </a>
           <div id="topbar-export-actions" class="topbar-actions" hidden>
-            <a id="link-export-md" class="btn-secondary" href="#" download>导出决策白皮书 (.md)</a>
-            <a id="link-export-json" class="btn-secondary" href="#" download>导出审计包 (.json)</a>
+            <a id="link-export-md" class="btn-secondary" href="#" download>导出白皮书 (.md)</a>
+            <a id="link-export-json" class="btn-secondary" href="#" download>导出 JSON</a>
           </div>
         </div>
       </header>
 
       <main class="chamber-container">
-        <!-- VIEW A: Compose & Convene -->
+        <!-- VIEW A: Streamlined Compose & AI Picker -->
         <section id="compose-view" aria-labelledby="main-heading">
-          <div class="editorial-header">
-            <h1 id="main-heading">让主流 AI 思想碰撞，锻造重大决策的共同最优解</h1>
-            <p class="editorial-lead">
-              支持直接调动你<strong>本机电脑的 ChatGPT / Claude / Antigravity 会员订阅</strong>与国内外主流 API 混合编队：通过「隔离盲评立论 → 匿名四维质询 → 多轮交锋修正 → Borda 共识计票 → 首席枢机裁决」五阶协议，为关键判断得出最优解。
-            </p>
+          <div class="compose-header-compact">
+            <h1 id="main-heading">提出需要权衡的决策问题</h1>
+            <p class="compose-sub">选择参会 AI，系统自动分配互补职责并完成匿名互评与综合裁决。</p>
           </div>
 
           <form id="deliberation-form" class="composer-sheet">
             <textarea
               id="input-question"
               class="question-textarea"
-              placeholder="输入你需要权衡的重大决策、战略取舍或复杂判断问题……&#10;例如：初创团队做企业级 AI SaaS，应优先切入高客单价私有化部署大客户，还是坚持公有云标准化 PLG 订阅？"
+              placeholder="输入你的核心问题或决策取舍……&#10;例如：初创团队做企业级 AI SaaS，应优先切入私有化大客户，还是坚持公有云 PLG 订阅？"
               required
             ></textarea>
 
-            <div class="context-drawer">
-              <textarea
-                id="input-context"
-                class="context-textarea"
-                placeholder="可选补充：已知边界条件、预算规模、时间窗口、团队配置或风险承受底线（如：团队共 9 人，账面现金流可支撑 14 个月）"
-              ></textarea>
+            <!-- Collapsible Optional Context -->
+            <div class="context-toggle-wrap">
+              <button id="btn-toggle-context" type="button" class="link-subtle-btn">
+                ＋ 补充背景、预算或约束条件（可选）
+              </button>
+              <div id="context-drawer" class="context-drawer" hidden>
+                <textarea
+                  id="input-context"
+                  class="context-textarea"
+                  placeholder="例如：核心团队 9 人、现金流 14 个月、需在 6 周内验证结果……"
+                ></textarea>
+              </div>
             </div>
 
+            <!-- Simple Inline AI Selector & Auto Role Switch -->
+            <div class="ai-picker-box">
+              <div class="ai-picker-head">
+                <div class="ai-picker-title-group">
+                  <span class="ai-picker-label">参会 AI</span>
+                  <span id="ai-selected-count" class="ai-count-pill">已选 3 位</span>
+                  <div class="role-mode-segmented" role="group" aria-label="角色分配方式">
+                    <button id="btn-role-auto" type="button" class="seg-btn active" title="系统根据议题自动为每个 AI 分配互补视角">
+                      ✨ 自动分配职责
+                    </button>
+                    <button id="btn-role-manual" type="button" class="seg-btn" title="为每个 AI 手动指定固定角色">
+                      手动指定
+                    </button>
+                  </div>
+                </div>
+                <div class="ai-picker-links">
+                  <button id="btn-toggle-custom-ai" type="button" class="link-subtle-btn">＋ 自定义模型</button>
+                  <button id="btn-goto-settings-inline" type="button" class="link-subtle-btn">配置路径 / API →</button>
+                </div>
+              </div>
+
+              <!-- Quick-toggle AI Chips -->
+              <div id="ai-picker-chips" class="ai-chips-grid"></div>
+
+              <!-- Optional Inline Add Custom Model Mini-Bar -->
+              <div id="custom-ai-bar" class="custom-ai-bar" hidden>
+                <select id="custom-ai-provider" aria-label="选择服务商"></select>
+                <input id="custom-ai-model" type="text" placeholder="模型 ID（订阅可填 default）" />
+                <input id="custom-ai-name" type="text" placeholder="显示名（可选）" />
+                <button id="btn-add-custom-ai" type="button" class="btn-secondary">加入参会</button>
+              </div>
+
+              <!-- Auto-role concise hint -->
+              <div id="auto-role-hint" class="ai-role-hint"></div>
+
+              <!-- Manual per-seat role selector (only shown when user switches to 手动指定) -->
+              <div id="manual-roles-panel" class="manual-roles-panel" hidden></div>
+            </div>
+
+            <!-- Compact Bottom Controls -->
             <div class="composer-controls-row">
-              <div class="protocol-pills" role="radiogroup" aria-label="思辨协议模式">
-                <button
-                  type="button"
-                  id="mode-deep-debate"
-                  class="protocol-pill active"
-                  data-mode="deep_debate"
-                >
-                  深度思辨博弈（5 阶段多轮交锋）
+              <div class="protocol-pills" role="radiogroup" aria-label="思辨模式">
+                <button type="button" id="mode-deep-debate" class="protocol-pill active" data-mode="deep_debate">
+                  深度思辨
                 </button>
-                <button
-                  type="button"
-                  id="mode-fast-council"
-                  class="protocol-pill"
-                  data-mode="fast_council"
-                >
-                  快速合议（3 阶段盲评综合）
+                <button type="button" id="mode-fast-council" class="protocol-pill" data-mode="fast_council">
+                  快速合议
                 </button>
-                <button
-                  type="button"
-                  id="mode-red-blue"
-                  class="protocol-pill"
-                  data-mode="red_blue"
-                >
-                  红蓝军极限施压（对抗审计）
+                <button type="button" id="mode-red-blue" class="protocol-pill" data-mode="red_blue">
+                  红蓝对抗
                 </button>
               </div>
 
-              <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+              <div class="composer-submit-group">
                 <label id="rounds-wrapper" class="rounds-control" for="select-rounds">
-                  <span>交锋轮数</span>
+                  <span>交锋</span>
                   <select id="select-rounds" class="rounds-select">
-                    <option value="1">1 轮反驳</option>
-                    <option value="2" selected>2 轮深辩（推荐）</option>
-                    <option value="3">3 轮极限收敛</option>
+                    <option value="1">1 轮</option>
+                    <option value="2" selected>2 轮</option>
+                    <option value="3">3 轮</option>
                   </select>
                 </label>
 
                 <button id="btn-start-deliberation" type="submit" class="btn-primary">
-                  <span>召集枢机议事 · 推演最优解</span>
+                  <span>开始思辨</span>
                 </button>
               </div>
             </div>
           </form>
 
-          <!-- Active Council Lineup Strip -->
-          <div class="roster-panel">
-            <div class="roster-header">
-              <div class="roster-title">
-                <span>当前出战议事席位</span>
-                <button
-                  id="btn-customize-seats"
-                  type="button"
-                  class="btn-secondary"
-                  style="padding: 3px 9px; font-size: 12px;"
-                >
-                  定制席位与角色
-                </button>
-                <button
-                  id="btn-open-sub-guide"
-                  type="button"
-                  class="btn-secondary"
-                  style="padding: 3px 9px; font-size: 12px;"
-                >
-                  接入本机订阅
-                </button>
-              </div>
-              <div id="lineup-templates-bar" class="roster-template-bar"></div>
-            </div>
-            <div id="active-seats-strip" class="seats-strip"></div>
-          </div>
-
-          <!-- One-Click High-Stakes Scenarios -->
+          <!-- Compact Sample Scenarios -->
           <div class="scenarios-section">
-            <div class="section-caption">典型高权重决策命题 · 一键填入体验</div>
+            <div class="section-caption">快速体验示例</div>
             <div id="scenarios-grid" class="scenarios-grid"></div>
           </div>
         </section>
@@ -187,20 +191,21 @@
             <div id="active-session-meta" class="question-banner-meta"></div>
             <h2 id="active-question-title"></h2>
             <div id="active-question-context" class="question-banner-context" hidden></div>
+            <div id="deliberation-roster-strip" class="delib-roster-strip" hidden></div>
           </div>
 
-          <!-- 5-Phase Live Stepper -->
+          <!-- Interactive Manual Desktop/Web Subscription Relay Queue -->
+          <div id="manual-relay-zone" hidden></div>
+
+          <!-- 5-Phase Live Progress Stepper -->
           <div id="phase-stepper" class="phase-stepper"></div>
 
-          <!-- Interactive Manual Desktop/Web Subscription Relay Queue -->
-          <div id="manual-relay-zone" class="stack-col" hidden></div>
-
-          <!-- Executive Optimal Decision Dossier (Top Priority Output) -->
+          <!-- Executive Optimal Decision Dossier -->
           <article id="dossier-container" class="dossier-card" hidden>
             <div class="dossier-header">
               <div>
-                <div class="dossier-kicker">Optimal Decision Dossier · 枢机终审裁决书</div>
-                <h3 id="dossier-arbiter-title" class="dossier-title">共同最优决策白皮书</h3>
+                <div class="dossier-kicker">枢机裁决 · 共同最优决策白皮书</div>
+                <h3 id="dossier-arbiter-title" class="dossier-title">正在综合多方交锋生成最终最优解…</h3>
               </div>
               <div id="dossier-kpis" class="consensus-kpis" hidden>
                 <div class="kpi-item">
@@ -216,40 +221,40 @@
             <div id="dossier-markdown" class="md-prose"></div>
           </article>
 
-          <!-- Telemetry: Borda Scoreboard + Convergence Trajectory -->
-          <div id="telemetry-section" class="telemetry-grid" hidden>
+          <!-- Quantitative Consensus Telemetry -->
+          <section id="telemetry-section" class="telemetry-grid" hidden>
             <div class="telemetry-panel">
               <h3>
-                <span>匿名博达计票与四维量化榜</span>
-                <span id="scoreboard-stage-badge" class="alias-pill">初筛</span>
+                <span>博达计数 (Borda) 与四维盲评榜单</span>
+                <span id="scoreboard-stage-badge" class="alias-pill">盲评初筛</span>
               </h3>
               <div id="borda-leaderboard"></div>
             </div>
             <div class="telemetry-panel">
               <h3>
-                <span>多轮思辨共识收敛轨迹</span>
-                <span id="consensus-status-badge" class="alias-pill">计算中</span>
+                <span>多轮收敛态势 (Kendall's W)</span>
+                <span id="consensus-status-badge" class="alias-pill">--</span>
               </h3>
               <div id="convergence-chart-box"></div>
             </div>
-          </div>
+          </section>
 
-          <!-- Human-in-the-Loop Constraint Follow-up -->
+          <!-- Human Constraint Follow-Up Bar -->
           <form id="followup-form" class="followup-box" hidden>
             <input
               id="input-followup"
               type="text"
               class="followup-input"
-              placeholder="条件变化？注入新约束发起增量博弈（例如：假设预算削减 50% 且必须在 6 周内完成交付，最优解如何调整？）"
+              placeholder="追加新约束或追问（例如：若预算砍半且必须 6 周上线，最优方案怎么调整？）"
               required
             />
             <button id="btn-submit-followup" type="submit" class="btn-primary" style="padding: 8px 16px; font-size: 13px;">
-              追加约束重审
+              追加约束再审
             </button>
           </form>
 
-          <!-- Full Audit Trail Inspector Tabs -->
-          <div class="inspector-tabs" role="tablist" aria-label="全链路思辨审计面板">
+          <!-- Detailed Phase Audit Inspector -->
+          <div class="inspector-tabs" role="tablist">
             <button type="button" id="tab-propose" class="inspector-tab active" data-tab="propose">
               1. 独立立论 (<span id="count-propose">0</span>)
             </button>
@@ -257,146 +262,153 @@
               2. 匿名交叉质询 (<span id="count-critique">0</span>)
             </button>
             <button type="button" id="tab-rebuttal" class="inspector-tab" data-tab="rebuttal">
-              3. 多轮思想交锋 (<span id="count-rebuttal">0</span>)
+              3. 多轮交锋演进 (<span id="count-rebuttal">0</span>)
             </button>
             <button type="button" id="tab-vote" class="inspector-tab" data-tab="vote">
-              4. 终局博达选票 (<span id="count-vote">0</span>)
+              4. 最终排序表决 (<span id="count-vote">0</span>)
             </button>
           </div>
 
           <div id="panel-propose" class="proposals-grid"></div>
-          <div id="panel-critique" class="proposals-grid" hidden></div>
+          <div id="panel-critique" class="stack-col" hidden></div>
           <div id="panel-rebuttal" class="stack-col" hidden></div>
           <div id="panel-vote" class="proposals-grid" hidden></div>
         </section>
-      </main>
-    </div>
-  </div>
 
-  <!-- Settings, Local Subscription & Seat Customization Modal -->
-  <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
-    <div class="modal-sheet">
-      <div class="modal-header">
-        <h2 id="settings-modal-title">本机订阅 (GPT / Claude / Antigravity) 与 API 接入</h2>
-        <button id="btn-close-settings" type="button" class="btn-secondary">关闭</button>
-      </div>
-
-      <div class="inspector-tabs" style="padding: 0 24px; margin-bottom: 0;">
-        <button type="button" id="modal-tab-subs" class="inspector-tab active" data-mtab="subs">
-          本机订阅免 API 费接入
-        </button>
-        <button type="button" id="modal-tab-keys" class="inspector-tab" data-mtab="keys">
-          云端 / 本地 API 密钥
-        </button>
-        <button type="button" id="modal-tab-seats" class="inspector-tab" data-mtab="seats">
-          议事席位混合编排
-        </button>
-      </div>
-
-      <div class="modal-body">
-        <!-- Modal Pane 0: Local Computer Subscriptions -->
-        <div id="modal-pane-subs" class="stack-col">
-          <div class="callout-strip stack-col" style="gap: 8px;">
+        <!-- VIEW C: Dedicated Full Settings Page -->
+        <section id="settings-view" class="settings-page" hidden aria-labelledby="settings-heading">
+          <div class="settings-page-header">
             <div>
-              <strong>四种官方合规方式调用你本机电脑的 ChatGPT / Claude / Antigravity 订阅（零 API 扣费）：</strong>
+              <h1 id="settings-heading">模型与连接设置</h1>
+              <p class="settings-page-sub">配置本机 AI 应用路径或云端 API 密钥，所有配置均保存在本地。</p>
             </div>
-            <div style="font-size: 12.5px; line-height: 1.6;">
-              1. <strong>最省心 · 免安装独立客户端直跑</strong>：直接下载
-              <a href="/api/download/AgoraCouncil.exe" download="AgoraCouncil.exe" style="color:var(--accent-primary);font-weight:700;">⬇ Windows 单文件版 (.exe)</a> 或
-              <a href="/api/download/AgoraCouncil-macOS.zip" download="AgoraCouncil-macOS.zip" style="color:var(--accent-primary);font-weight:700;">⬇ macOS 通用应用包 (AgoraCouncil.app · 支持 M系与Intel)</a>
-              （终端单文件版：<a href="/api/download/agoracouncil-macos-arm64" download style="color:var(--accent-primary);">Mac Apple Silicon</a> / <a href="/api/download/agoracouncil-macos-intel" download style="color:var(--accent-primary);">Mac Intel</a>），无需安装 Python，双击运行即自动弹出浏览器并直调本机已登录的 <code>codex</code>、<code>claude</code> 与 <code>agy</code>。<br />
-              2. <strong>远程单文件桥接</strong>：若服务端运行在云端/容器，在你本地电脑下载并运行下方桥接脚本，即可把本机三大订阅实时桥接至当前页面。<br />
-              3. <strong>免安装 CLI · 网页/桌面窗口接力</strong>：直接点击下方「启用桌面/网页窗口接力阵容」，在每阶段一键复制提示词到你打开的 ChatGPT / Claude / Antigravity 窗口并粘贴回传。<br />
-              4. <strong>MCP 原生驻场</strong>：将本系统的 <code>agora-mcp</code> 挂载至你本地 Antigravity (<code>~/.gemini/config/mcp_config.json</code>) 或 Claude Desktop。
-            </div>
-            <div style="display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px;">
-              <button id="btn-apply-sub-trio" type="button" class="btn-primary" style="padding: 6px 13px; font-size: 12.5px;">
-                设为本机三大 CLI 订阅阵容
-              </button>
-              <button id="btn-apply-manual-relay" type="button" class="btn-secondary">
-                设为网页/桌面窗口粘贴接力阵容
-              </button>
-              <button id="btn-rescan-subs" type="button" class="btn-secondary">
-                重新扫描本机订阅环境
+            <div class="settings-header-actions">
+              <span id="settings-save-feedback" class="settings-feedback"></span>
+              <button id="btn-save-settings" type="button" class="btn-primary" style="padding: 8px 18px; font-size: 13.5px;">
+                保存设置
               </button>
             </div>
           </div>
 
-          <div id="subscription-cards-list" class="stack-col" style="gap: 10px;"></div>
-
-          <div class="sub-card">
-            <div class="sub-card-head">
-              <strong>跨网桥接器（将你本地笔记本订阅接入远程议事厅）</strong>
-              <span id="bridge-workers-badge" class="sub-status-tag">当前无远程桥接节点</span>
-            </div>
-            <div style="font-size: 12.5px; color: var(--ink-secondary);">
-              第一步：<a href="/api/bridge/script" download style="color:var(--accent-primary);font-weight:600;">下载零依赖单文件脚本 agora_local_bridge.py</a> 到你自己的电脑；第二步：在你电脑终端运行：
-            </div>
-            <div class="code-cmd-bar">
-              <code id="bridge-cmd-text">python3 agora_local_bridge.py --server http://127.0.0.1:8000 --token ...</code>
-              <button id="btn-copy-bridge-cmd" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制命令</button>
-            </div>
-          </div>
-
-          <div class="sub-card">
-            <div class="sub-card-head">
-              <strong>Antigravity IDE / Claude Desktop MCP 协议接入配置</strong>
-              <button id="btn-copy-mcp-json" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制 MCP JSON</button>
-            </div>
-            <div style="font-size: 12px; color: var(--ink-muted);">
-              在本地电脑解压项目后，将以下内容加入 Antigravity 的 <code>~/.gemini/config/mcp_config.json</code> 或 Claude Desktop 配置（将路径替换为你本机解压路径）：
-            </div>
-            <pre id="mcp-json-preview" style="margin:0;padding:10px;background:var(--bg-subtle);border-radius:6px;font-size:11.5px;overflow-x:auto;font-family:var(--font-mono);"></pre>
-          </div>
-        </div>
-
-        <!-- Modal Pane 1: Provider API Keys -->
-        <div id="modal-pane-keys" class="stack-col" hidden>
-          <div class="callout-strip">
-            <strong>订阅 + API 混合智能路由：</strong>你可以将本机订阅席位与任意 API 席位（如 DeepSeek、通义千问、OpenRouter 或本地 Ollama）自由混编。未配置任何订阅或 API 时默认启用<strong>内置高仿真推演沙盒</strong>。
-          </div>
-
-          <label style="display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer;">
-            <input id="chk-force-demo" type="checkbox" />
-            <span>强制使用内置高仿真推演沙盒（离线零成本秒级演示）</span>
-          </label>
-
-          <div id="providers-config-list" class="stack-col" style="gap: 8px;"></div>
-
-          <div class="callout-strip stack-col" style="gap: 8px;">
-            <strong>本地 Ollama 与自定义 OpenAI 兼容网关</strong>
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+          <!-- Settings Section 1: Local Apps / Subscriptions -->
+          <div class="settings-section-card">
+            <div class="settings-section-head">
               <div>
-                <label style="font-size: 12px; color: var(--ink-muted);">自定义网关 Base URL (OneAPI / vLLM)</label>
-                <input id="input-custom-url" type="text" class="provider-input" placeholder="https://your-gateway.com/v1" />
+                <h2>本机应用与订阅连接（免 API 费）</h2>
+                <p>自动扫描本机已安装的官方 CLI，也可以直接手动填写或浏览选择可执行文件路径。</p>
               </div>
+              <button id="btn-rescan-subs" type="button" class="btn-secondary">重新扫描</button>
+            </div>
+
+            <div id="subscription-cards-list" class="stack-col" style="gap: 10px;"></div>
+
+            <!-- Local Ollama -->
+            <div class="sub-card" style="margin-top: 10px;">
+              <div class="sub-card-head">
+                <label class="inline-check-label">
+                  <input id="chk-ollama-enabled" type="checkbox" />
+                  <strong>本地 Ollama 开源模型</strong>
+                </label>
+                <span class="sub-status-tag">局域网 / 本机推理</span>
+              </div>
+              <div class="path-input-row">
+                <input
+                  id="input-ollama-url"
+                  type="text"
+                  class="provider-input"
+                  value="http://localhost:11434/v1"
+                  placeholder="http://localhost:11434/v1"
+                />
+                <button id="btn-test-ollama" type="button" class="btn-secondary">测试连接</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Settings Section 2: Cloud APIs & Custom Gateway -->
+          <div class="settings-section-card">
+            <div class="settings-section-head">
               <div>
-                <label style="font-size: 12px; color: var(--ink-muted);">Ollama 地址（勾选下方启用本地开源模型）</label>
-                <div style="display: flex; gap: 6px; align-items: center;">
-                  <input id="chk-ollama-enabled" type="checkbox" title="启用本地 Ollama" />
-                  <input id="input-ollama-url" type="text" class="provider-input" value="http://localhost:11434/v1" />
+                <h2>云端 API 密钥与自定义网关</h2>
+                <p>只需配置 1 个 OpenRouter 密钥即可驱动多家模型，也可分别填写各厂商官方 Key。</p>
+              </div>
+              <label class="inline-check-label" style="font-size: 13px;">
+                <input id="chk-force-demo" type="checkbox" />
+                <span>离线演示沙盒模式</span>
+              </label>
+            </div>
+
+            <div id="providers-primary-list" class="stack-col" style="gap: 8px;"></div>
+
+            <details id="providers-more-details" class="settings-accordion" style="margin-top: 10px;">
+              <summary>展开更多国内与聚合服务商（硅基流动 / 通义千问 / Kimi / 智谱 / xAI）</summary>
+              <div id="providers-secondary-list" class="stack-col" style="gap: 8px; margin-top: 10px;"></div>
+            </details>
+
+            <!-- Custom OpenAI-compatible Gateway -->
+            <div class="sub-card" style="margin-top: 12px;">
+              <div class="sub-card-head">
+                <strong>自定义 OpenAI 兼容网关（OneAPI / vLLM / 中转站）</strong>
+                <button id="btn-test-custom" type="button" class="btn-secondary">测试连接</button>
+              </div>
+              <div class="custom-gw-grid">
+                <div>
+                  <label class="field-mini-label" for="input-custom-url">Base URL</label>
+                  <input id="input-custom-url" type="text" class="provider-input" placeholder="https://your-gateway.com/v1" />
+                </div>
+                <div>
+                  <label class="field-mini-label" for="input-custom-key">API Key（可选）</label>
+                  <input id="input-custom-key" type="password" class="provider-input" data-key-input="custom" placeholder="粘贴自定义网关密钥…" autocomplete="off" />
+                </div>
+                <div>
+                  <label class="field-mini-label" for="input-custom-model">默认模型名</label>
+                  <input id="input-custom-model" type="text" class="provider-input" placeholder="gpt-4o" />
                 </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- Modal Pane 2: Seats Editor -->
-        <div id="modal-pane-seats" class="stack-col" hidden>
-          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-            <span style="font-size: 13px; color: var(--ink-secondary);">支持 2–6 席自由混编（例如：席位1 用本机 ChatGPT 订阅 + 席位2 用本机 Claude 订阅 + 席位3 用 Antigravity 订阅 + 席位4 用 DeepSeek API）：</span>
-            <button id="btn-add-seat" type="button" class="btn-secondary">＋ 新增席位</button>
-          </div>
-          <div id="seat-editor-list" class="stack-col" style="gap: 8px;"></div>
-        </div>
-      </div>
+          <!-- Settings Section 3: Advanced (Bridge, MCP, Web-only Downloads) -->
+          <details class="settings-section-card settings-accordion-card">
+            <summary class="settings-accordion-summary">
+              <span>高级连接：远程桥接脚本、MCP 协议挂载与网页接力说明</span>
+            </summary>
+            <div class="stack-col" style="margin-top: 14px;">
+              <div class="sub-card">
+                <div class="sub-card-head">
+                  <strong>跨网桥接器（连接另一台电脑上的本机订阅）</strong>
+                  <span id="bridge-workers-badge" class="sub-status-tag">无远程节点</span>
+                </div>
+                <div style="font-size: 12.5px; color: var(--ink-secondary);">
+                  先 <a href="/api/bridge/script" download style="color:var(--accent-primary);font-weight:600;">下载 agora_local_bridge.py</a>，然后在目标电脑终端运行：
+                </div>
+                <div class="code-cmd-bar">
+                  <code id="bridge-cmd-text">python3 agora_local_bridge.py --server http://127.0.0.1:8000 --token ...</code>
+                  <button id="btn-copy-bridge-cmd" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制</button>
+                </div>
+              </div>
 
-      <div class="modal-footer">
-        <span id="settings-save-feedback" style="font-size: 12.5px; color: var(--ink-secondary);">所有配置与路径保存在本地 SQLite，不提取任何账号隐私凭证。</span>
-        <button id="btn-save-settings" type="button" class="btn-primary" style="padding: 8px 18px;">
-          保存配置
-        </button>
-      </div>
+              <div class="sub-card">
+                <div class="sub-card-head">
+                  <strong>Antigravity IDE / Claude Desktop MCP 配置</strong>
+                  <button id="btn-copy-mcp-json" type="button" class="btn-secondary" style="padding: 3px 9px; font-size: 11.5px;">复制 JSON</button>
+                </div>
+                <pre id="mcp-json-preview" class="mcp-code-box"></pre>
+              </div>
+
+              <div id="web-downloads-card" class="sub-card" hidden>
+                <div class="sub-card-head">
+                  <strong>下载独立桌面客户端</strong>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                  <a id="link-download-win-exe" class="btn-secondary" href="/api/download/AgoraCouncil.exe" download="AgoraCouncil.exe">Windows 独立应用 (.exe)</a>
+                  <a id="link-download-mac-app" class="btn-secondary" href="/api/download/AgoraCouncil-macOS.zip" download="AgoraCouncil-macOS.zip">macOS 通用应用 (.app)</a>
+                  <a id="link-download-local-zip" class="btn-secondary" href="/api/download/portable.zip" download>Python 源码包 (.zip)</a>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+      </main>
     </div>
   </div>
 

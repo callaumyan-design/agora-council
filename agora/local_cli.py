@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -97,13 +98,26 @@ SUBSCRIPTION_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _wrap_windows_cmd(cmd: List[str]) -> List[str]:
+    if sys.platform == "win32" and cmd and cmd[0].lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/d", "/s", "/c", *cmd]
+    return cmd
+
+
+def _subprocess_win_kwargs() -> Dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 async def _probe_version(binary_path: str) -> str:
     try:
+        cmd = _wrap_windows_cmd([binary_path, "--version"])
         proc = await asyncio.create_subprocess_exec(
-            binary_path,
-            "--version",
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_subprocess_win_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         out = strip_ansi((stdout or b"").decode("utf-8", errors="replace")).strip()
@@ -216,13 +230,15 @@ async def _run_raw_subprocess(
     on_line: Optional[Callable[[str], Any]],
     timeout_sec: float,
 ) -> Tuple[int, str, str]:
+    exec_cmd = _wrap_windows_cmd(cmd)
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *exec_cmd,
         stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
         env=env,
+        **_subprocess_win_kwargs(),
     )
 
     if stdin_text is not None and proc.stdin is not None:
