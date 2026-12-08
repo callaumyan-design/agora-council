@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +40,12 @@ from .presets import (
 )
 from .providers import fetch_provider_models, test_provider_connection
 from .storage import AgoraStorage, export_session_markdown
+from .token_cost import (
+    TokenCostService,
+    build_token_cost_usage_report,
+    resolve_cost_window,
+    summarize_connected_channels,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT_DIR / "static"
@@ -108,10 +114,43 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     storage = AgoraStorage(db_path=db_path)
     bridge_hub = LocalBridgeHub(pairing_token=storage.get_or_create_bridge_token())
     relay_broker = ManualRelayBroker()
+    token_cost_svc = TokenCostService(data_dir=storage.db_path.parent)
 
     app.state.storage = storage
     app.state.bridge_hub = bridge_hub
     app.state.relay_broker = relay_broker
+    app.state.token_cost = token_cost_svc
+
+    @app.get("/api/token-cost/report")
+    async def token_cost_report(
+        days: Optional[str] = None,
+        from_: Optional[str] = Query(default=None, alias="from"),
+        to: Optional[str] = None,
+        force: Optional[str] = None,
+    ) -> Response:
+        import time as _time
+
+        raw_settings = storage.get_settings_raw()
+        is_force = force == "1"
+        window = resolve_cost_window(days, from_, to)
+        fx = await token_cost_svc.ensure_rate(force=is_force)
+        balances = await token_cost_svc.fetch_balances(raw_settings, force=is_force)
+        sessions = storage.load_all_session_payloads()
+        usage = build_token_cost_usage_report(sessions, window, fx)
+        channels = summarize_connected_channels(raw_settings, bridge_hub=bridge_hub)
+        return Response(
+            content=json.dumps(
+                {
+                    "at": int(_time.time() * 1000),
+                    "balances": balances,
+                    "connectedChannels": channels,
+                    "usage": usage,
+                },
+                ensure_ascii=False,
+            ),
+            media_type="application/json; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:

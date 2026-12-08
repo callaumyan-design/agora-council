@@ -1,6 +1,6 @@
 # 枢机 · Agora Council — 项目交接文档 (HANDOFF)
 
-> 版本：v2.4.1 ｜ 协议：MIT ｜ 更新日期：2026-12-08
+> 版本：v2.5.0 ｜ 协议：MIT ｜ 更新日期：2026-12-08
 
 本文档面向接手维护/二次开发的工程师，帮助你 30 分钟内理解架构、跑通构建、找到关键代码。终端用户使用说明请看 [README.md](README.md)。
 
@@ -39,10 +39,11 @@ agora/
   presets.py       议会预设（席位组合）
   demo_simulator.py 零 Key 模拟器
   storage.py       SQLite 持久化 + Markdown 决策档案导出
+  token_cost.py    Token 四桶计费、人民币/美元价目表、实时汇率缓存、余额查询与用量报表
   cli.py           `agora` Rich 命令行
-static/            原生 HTML/CSS/JS 前端（index.html, css/index.css, js/*）
+static/            原生 HTML/CSS/JS 前端（index.html, css/index.css, js/*，含 js/token_cost.js）
 bridge/            单文件远程桥接脚本（在用户自己电脑上运行）
-internal/server/   Go 版引擎/打分/供应商/存储/MCP/HTTP 处理
+internal/server/   Go 版引擎/打分/供应商/存储/MCP/HTTP 处理/Token 计费（tokencost.go）
 cmd/agoracouncil/  Go 桌面主程序（Windows WebView2 / macOS WKWebView 独立窗口、--web、--mcp）
 packaging/         纯 Python 生成 macOS AppIcon.icns 与 Windows AgoraCouncil.ico / winres.json
 tests/             pytest 测试（API、引擎、自动职责分配、打分、订阅）

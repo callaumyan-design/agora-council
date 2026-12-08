@@ -1224,11 +1224,61 @@ func FetchProviderModels(ctx context.Context, provider, apiKey, baseURL, binaryP
 }
 
 type LLMResult struct {
-	Content   string
-	Reasoning string
-	LatencyMs int
-	Tokens    int
-	Error     string
+	Content          string
+	Reasoning        string
+	LatencyMs        int
+	Tokens           int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ReasoningTokens  int
+	ExactUsage       bool
+	Error            string
+}
+
+// EstimateTextTokens estimates token counts with CJK-aware weights:
+// CJK / fullwidth runes (~1.5 tokens each) and Latin/ASCII/punctuation (~0.28 tokens each).
+func EstimateTextTokens(text string) int {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return 0
+	}
+	var sum float64
+	for _, r := range text {
+		if r >= 0x2E80 {
+			sum += 1.5
+		} else {
+			sum += 0.28
+		}
+	}
+	n := int(sum + 0.5)
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+func asIntUsage(v any) int {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 {
+			return int(x)
+		}
+	case int:
+		if x > 0 {
+			return x
+		}
+	case int64:
+		if x > 0 {
+			return int(x)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	}
+	return 0
 }
 
 func CallLiveModel(
@@ -1249,8 +1299,20 @@ func CallLiveModel(
 		} else {
 			content, lat, errStr = RunSubscriptionCLI(ctx, ep.Provider, ep.Model, sysPrompt, usrPrompt, ep.KeyOrBin, onChunk)
 		}
-		toks := (len(content) + len(usrPrompt)) / 3
-		return LLMResult{Content: content, LatencyMs: lat, Tokens: toks, Error: errStr}
+		inToks := EstimateTextTokens(sysPrompt + "\n" + usrPrompt)
+		outToks := EstimateTextTokens(content)
+		if errStr != "" && outToks == 0 {
+			inToks = 0
+		}
+		return LLMResult{
+			Content:      content,
+			LatencyMs:    lat,
+			Tokens:       inToks + outToks,
+			InputTokens:  inToks,
+			OutputTokens: outToks,
+			ExactUsage:   false,
+			Error:        errStr,
+		}
 	}
 	if meta.Protocol == "anthropic" {
 		return streamAnthropicHTTP(ctx, ep, sysPrompt, usrPrompt, temperature, maxTokens, onChunk)
@@ -1259,6 +1321,10 @@ func CallLiveModel(
 }
 
 func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPrompt string, temp float64, maxToks int, onChunk func(string)) LLMResult {
+	return streamOpenAIHTTPWithOpts(ctx, ep, sysPrompt, usrPrompt, temp, maxToks, onChunk, true)
+}
+
+func streamOpenAIHTTPWithOpts(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPrompt string, temp float64, maxToks int, onChunk func(string), includeUsage bool) LLMResult {
 	t0 := time.Now()
 	var msgs []map[string]string
 	if sysPrompt != "" {
@@ -1267,6 +1333,9 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 	msgs = append(msgs, map[string]string{"role": "user", "content": usrPrompt})
 
 	body := map[string]any{"model": ep.Model, "messages": msgs, "stream": true}
+	if includeUsage {
+		body["stream_options"] = map[string]any{"include_usage": true}
+	}
 	lowM := strings.ToLower(ep.Model)
 	isStrictReasoning := strings.Contains(lowM, "o1") || strings.Contains(lowM, "o3") || strings.Contains(lowM, "o4") || strings.Contains(lowM, "reasoner") || strings.Contains(lowM, "qwq")
 	if !isStrictReasoning {
@@ -1305,11 +1374,19 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 
 	if resp.StatusCode >= 400 {
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
-		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+		errBody := string(eb)
+		if includeUsage && resp.StatusCode == 400 && strings.Contains(strings.ToLower(errBody), "stream_options") {
+			return streamOpenAIHTTPWithOpts(ctx, ep, sysPrompt, usrPrompt, temp, maxToks, onChunk, false)
+		}
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, errBody)}
 	}
 
 	var outBuf, reasonBuf strings.Builder
 	finishReason := ""
+	var promptToks, compToks, cacheRead, cacheWrite, reasoningToks, cacheMiss int
+	hasCacheMiss := false
+	gotUsage := false
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -1325,6 +1402,59 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 		if json.Unmarshal([]byte(data), &pkt) != nil {
 			continue
 		}
+		// Parse usage BEFORE checking choices because OpenAI/Qwen/DeepSeek emit
+		// the final usage chunk with an empty `choices: []` array.
+		if usage, ok := pkt["usage"].(map[string]any); ok && usage != nil {
+			pt := asIntUsage(usage["prompt_tokens"])
+			if pt == 0 {
+				pt = asIntUsage(usage["input_tokens"])
+			}
+			ct := asIntUsage(usage["completion_tokens"])
+			if ct == 0 {
+				ct = asIntUsage(usage["output_tokens"])
+			}
+			if pt > 0 || ct > 0 {
+				gotUsage = true
+				promptToks = pt
+				compToks = ct
+				if cr := asIntUsage(usage["prompt_cache_hit_tokens"]); cr > 0 {
+					cacheRead = cr
+				} else if cr := asIntUsage(usage["cache_read_input_tokens"]); cr > 0 {
+					cacheRead = cr
+				}
+				if ptd, ok := usage["prompt_tokens_details"].(map[string]any); ok && ptd != nil {
+					if cr := asIntUsage(ptd["cached_tokens"]); cr > 0 {
+						cacheRead = cr
+					}
+					if cw := asIntUsage(ptd["cache_creation_tokens"]); cw > 0 {
+						cacheWrite = cw
+					}
+				}
+				if itd, ok := usage["input_tokens_details"].(map[string]any); ok && itd != nil {
+					if cr := asIntUsage(itd["cached_tokens"]); cr > 0 {
+						cacheRead = cr
+					}
+				}
+				if cw := asIntUsage(usage["cache_creation_input_tokens"]); cw > 0 {
+					cacheWrite = cw
+				}
+				if _, exists := usage["prompt_cache_miss_tokens"]; exists {
+					cacheMiss = asIntUsage(usage["prompt_cache_miss_tokens"])
+					hasCacheMiss = true
+				}
+				if ctd, ok := usage["completion_tokens_details"].(map[string]any); ok && ctd != nil {
+					if rt := asIntUsage(ctd["reasoning_tokens"]); rt > 0 {
+						reasoningToks = rt
+					}
+				}
+				if otd, ok := usage["output_tokens_details"].(map[string]any); ok && otd != nil {
+					if rt := asIntUsage(otd["reasoning_tokens"]); rt > 0 {
+						reasoningToks = rt
+					}
+				}
+			}
+		}
+
 		choices, _ := pkt["choices"].([]any)
 		if len(choices) == 0 {
 			continue
@@ -1349,22 +1479,59 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 	}
 	txt := strings.TrimSpace(outBuf.String())
 	reasonTxt := strings.TrimSpace(reasonBuf.String())
+
+	var inToks, outToks, totalToks int
+	if gotUsage {
+		if hasCacheMiss {
+			inToks = cacheMiss
+		} else {
+			inToks = maxInt(0, promptToks-cacheRead-cacheWrite)
+		}
+		outToks = compToks
+		if reasoningToks == 0 && reasonTxt != "" && outToks > 0 {
+			estR := EstimateTextTokens(reasonTxt)
+			if estR > outToks {
+				estR = outToks
+			}
+			reasoningToks = estR
+		}
+		totalToks = inToks + outToks + cacheRead + cacheWrite
+	} else {
+		inToks = EstimateTextTokens(sysPrompt + "\n" + usrPrompt)
+		reasoningToks = EstimateTextTokens(reasonTxt)
+		outToks = EstimateTextTokens(txt) + reasoningToks
+		totalToks = inToks + outToks
+	}
+
 	if txt == "" && reasonTxt != "" {
 		msg := "模型思考内容耗尽输出额度，未返回正文（请重试或更换模型）"
 		if finishReason != "" {
 			msg = fmt.Sprintf("%s [finish_reason=%s]", msg, finishReason)
 		}
 		return LLMResult{
-			Reasoning: reasonTxt,
-			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Error:     msg,
+			Reasoning:        reasonTxt,
+			LatencyMs:        int(time.Since(t0).Milliseconds()),
+			Tokens:           totalToks,
+			InputTokens:      inToks,
+			OutputTokens:     outToks,
+			CacheReadTokens:  cacheRead,
+			CacheWriteTokens: cacheWrite,
+			ReasoningTokens:  reasoningToks,
+			ExactUsage:       gotUsage,
+			Error:            msg,
 		}
 	}
 	return LLMResult{
-		Content:   txt,
-		Reasoning: reasonTxt,
-		LatencyMs: int(time.Since(t0).Milliseconds()),
-		Tokens:    maxInt(1, (len(txt)+len(reasonTxt)+len(usrPrompt))/3),
+		Content:          txt,
+		Reasoning:        reasonTxt,
+		LatencyMs:        int(time.Since(t0).Milliseconds()),
+		Tokens:           maxInt(1, totalToks),
+		InputTokens:      inToks,
+		OutputTokens:     outToks,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+		ReasoningTokens:  reasoningToks,
+		ExactUsage:       gotUsage,
 	}
 }
 
@@ -1411,6 +1578,9 @@ func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, us
 	}
 
 	var outBuf strings.Builder
+	var inToks, outToks, cacheRead, cacheWrite int
+	gotUsage := false
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -1422,7 +1592,8 @@ func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, us
 		if json.Unmarshal([]byte(strings.TrimSpace(line[5:])), &pkt) != nil {
 			continue
 		}
-		if asString(pkt["type"]) == "content_block_delta" {
+		switch asString(pkt["type"]) {
+		case "content_block_delta":
 			if delta, ok := pkt["delta"].(map[string]any); ok {
 				if piece, ok := delta["text"].(string); ok && piece != "" {
 					outBuf.WriteString(piece)
@@ -1431,12 +1602,54 @@ func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, us
 					}
 				}
 			}
+		case "message_start":
+			if msg, ok := pkt["message"].(map[string]any); ok && msg != nil {
+				if u, ok := msg["usage"].(map[string]any); ok && u != nil {
+					gotUsage = true
+					inToks = asIntUsage(u["input_tokens"])
+					cacheRead = asIntUsage(u["cache_read_input_tokens"])
+					cacheWrite = asIntUsage(u["cache_creation_input_tokens"])
+					if ot := asIntUsage(u["output_tokens"]); ot > outToks {
+						outToks = ot
+					}
+				}
+			}
+		case "message_delta":
+			if u, ok := pkt["usage"].(map[string]any); ok && u != nil {
+				gotUsage = true
+				if ot := asIntUsage(u["output_tokens"]); ot > outToks {
+					outToks = ot
+				}
+				if it := asIntUsage(u["input_tokens"]); it > 0 && inToks == 0 {
+					inToks = it
+				}
+				if cr := asIntUsage(u["cache_read_input_tokens"]); cr > 0 && cacheRead == 0 {
+					cacheRead = cr
+				}
+				if cw := asIntUsage(u["cache_creation_input_tokens"]); cw > 0 && cacheWrite == 0 {
+					cacheWrite = cw
+				}
+			}
 		}
 	}
 	txt := strings.TrimSpace(outBuf.String())
+	totalToks := inToks + outToks + cacheRead + cacheWrite
+	if !gotUsage || totalToks == 0 {
+		inToks = EstimateTextTokens(sysPrompt + "\n" + usrPrompt)
+		outToks = EstimateTextTokens(txt)
+		cacheRead = 0
+		cacheWrite = 0
+		totalToks = inToks + outToks
+		gotUsage = false
+	}
 	return LLMResult{
-		Content:   txt,
-		LatencyMs: int(time.Since(t0).Milliseconds()),
-		Tokens:    maxInt(1, (len(txt)+len(usrPrompt))/3),
+		Content:          txt,
+		LatencyMs:        int(time.Since(t0).Milliseconds()),
+		Tokens:           maxInt(1, totalToks),
+		InputTokens:      inToks,
+		OutputTokens:     outToks,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+		ExactUsage:       gotUsage,
 	}
 }

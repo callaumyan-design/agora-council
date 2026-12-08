@@ -29,7 +29,7 @@ from .models import (
     SeatConfig,
 )
 from .presets import COGNITIVE_STANCES, PROVIDER_CATALOG, get_default_seats
-from .providers import LLMCallResult, resolve_effective_endpoint, stream_llm_completion
+from .providers import LLMCallResult, estimate_text_tokens, resolve_effective_endpoint, stream_llm_completion
 from .scoring import (
     assign_blind_aliases,
     compute_consensus_scoreboard,
@@ -39,6 +39,11 @@ from .scoring import (
     strip_reasoning_blocks,
 )
 from .storage import AgoraStorage
+from .token_cost import (
+    TokenCostService,
+    classify_billing_mode,
+    compute_session_cost_summary,
+)
 
 
 PLAIN_STYLE_RULE = (
@@ -219,10 +224,10 @@ async def _refine_seat_roles_with_coordinator(
     context: str,
     resolved_endpoints: Dict[str, tuple],
     bridge_hub: Optional[LocalBridgeHub],
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     coord_ep = _pick_coordinator_endpoint(seats, resolved_endpoints)
     if coord_ep is None:
-        return seats
+        return seats, None
 
     ep_prov, ep_model, ep_url, ep_key, _ = coord_ep
     seat_desc = "\n".join(f"- {s['seat_id']}: {s['display_name']} ({s['model']})" for s in seats)
@@ -235,6 +240,7 @@ async def _refine_seat_roles_with_coordinator(
         f"可选 stance_id 仅限：{', '.join(CORE_AUTO_STANCES)}\n"
         '请输出 JSON，格式如下：\n{"seat_1":{"stance_id":"first_principles","role_title":"4-10字平实具体的角度名","focus":"用一句大白话写清该 AI 专门负责分析哪一块问题"}}'
     )
+    coord_usage: Optional[Dict[str, Any]] = None
     try:
         res = await asyncio.wait_for(
             stream_llm_completion(
@@ -251,6 +257,25 @@ async def _refine_seat_roles_with_coordinator(
             ),
             timeout=18.0,
         )
+        if res.tokens > 0 or res.input_tokens > 0 or res.output_tokens > 0:
+            tot = res.input_tokens + res.output_tokens + res.cache_read_tokens + res.cache_write_tokens
+            if tot == 0:
+                tot = res.tokens
+            coord_usage = {
+                "ts_ms": int(time.time() * 1000),
+                "phase": "assign_roles",
+                "seat_id": "coordinator",
+                "provider": ep_prov,
+                "model": ep_model,
+                "billing_mode": classify_billing_mode(ep_prov),
+                "input": res.input_tokens,
+                "output": res.output_tokens,
+                "cache_read": res.cache_read_tokens,
+                "cache_write": res.cache_write_tokens,
+                "reasoning": res.reasoning_tokens,
+                "total": tot,
+                "exact": res.exact_usage,
+            }
         if not res.error and res.content.strip():
             parsed = _parse_role_assignment_json(res.content)
             used_live: set[str] = set()
@@ -275,7 +300,7 @@ async def _refine_seat_roles_with_coordinator(
     except Exception:
         pass
 
-    return seats
+    return seats, coord_usage
 
 
 async def _auto_assign_seat_roles(
@@ -294,7 +319,7 @@ async def _auto_assign_seat_roles(
     )
     if not assigned or mode == DeliberationMode.RED_BLUE:
         return seats, assigned
-    seats = await _refine_seat_roles_with_coordinator(
+    seats, _ = await _refine_seat_roles_with_coordinator(
         seats=seats,
         question=question,
         context=context,
@@ -403,12 +428,17 @@ async def _execute_model_turn(
         final_text = demo_fn() if (use_fallback or not pasted_text) else pasted_text
         if on_chunk:
             await _simulate_streaming_chunks(final_text, on_chunk, chunk_size=48, delay_sec=0.005)
+        in_tok = estimate_text_tokens(combined_prompt)
+        out_tok = estimate_text_tokens(final_text)
         return LLMCallResult(
             content=final_text,
             provider="manual_relay",
             model=ep_model,
             latency_ms=int((time.perf_counter() - t0) * 1000),
-            tokens=max(1, len(final_text) // 2),
+            tokens=max(1, in_tok + out_tok),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            exact_usage=False,
         )
 
     # 3. LIVE model execution — NEVER substitute fake demo simulator prose on failure!
@@ -513,6 +543,53 @@ async def run_deliberation_stream(
         else ["propose", "critique", "rebuttal", "vote", "synthesize"]
     )
 
+    usage_calls: List[Dict[str, Any]] = []
+    active_usd_cny = float(TokenCostService(storage.db_path.parent).get_cached_or_fallback_rate()["usdToCny"])
+
+    def _build_metrics() -> Dict[str, Any]:
+        m = compute_session_cost_summary(usage_calls, active_usd_cny)
+        m["duration_sec"] = round(time.perf_counter() - t_start, 2)
+        m["convergence_curve"] = session["metrics"].get("convergence_curve", [])
+        return m
+
+    def _sync_usage_into_session() -> Dict[str, Any]:
+        session["usage_calls"] = list(usage_calls)
+        m = _build_metrics()
+        session["metrics"] = m
+        return m
+
+    def _make_usage_record(phase: str, seat_id: str, provider: str, model: str, res: LLMCallResult) -> Optional[Dict[str, Any]]:
+        bm = classify_billing_mode(provider)
+        if bm == "demo":
+            return None
+        in_t = res.input_tokens
+        out_t = res.output_tokens
+        cr_t = res.cache_read_tokens
+        cw_t = res.cache_write_tokens
+        r_t = res.reasoning_tokens
+        tot = in_t + out_t + cr_t + cw_t
+        if tot == 0 and res.tokens > 0:
+            out_t = max(1, res.tokens // 2)
+            in_t = max(0, res.tokens - out_t)
+            tot = in_t + out_t
+        if tot <= 0:
+            return None
+        return {
+            "ts_ms": int(time.time() * 1000),
+            "phase": phase,
+            "seat_id": seat_id,
+            "provider": provider,
+            "model": model,
+            "billing_mode": bm,
+            "input": in_t,
+            "output": out_t,
+            "cache_read": cr_t,
+            "cache_write": cw_t,
+            "reasoning": r_t,
+            "total": tot,
+            "exact": bool(res.exact_usage),
+        }
+
     yield {
         "type": "session_init",
         "session_id": session_id,
@@ -536,16 +613,20 @@ async def run_deliberation_stream(
             "title": "准备中 · 自动分配讨论视角",
             "subtitle": "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…",
         }
-        seats = await _refine_seat_roles_with_coordinator(
+        seats, coord_usage = await _refine_seat_roles_with_coordinator(
             seats=seats,
             question=req.question,
             context=effective_context,
             resolved_endpoints=resolved_endpoints,
             bridge_hub=bridge_hub,
         )
+        if coord_usage and coord_usage.get("billing_mode") != "demo" and coord_usage.get("total", 0) > 0:
+            usage_calls.append(coord_usage)
+            yield {"type": "usage_update", "metrics": _build_metrics()}
         for s in seats:
             alias_to_seat[s["alias"]] = s
         session["seats"] = seats
+        _sync_usage_into_session()
         storage.save_session_payload(session)
 
     if roles_auto_assigned:
@@ -614,6 +695,10 @@ async def run_deliberation_stream(
             "failed": failed,
             "error": res.error or "",
         }
+        u_rec = _make_usage_record("propose", sid, seat["effective_provider"], seat["effective_model"], res)
+        if u_rec:
+            usage_calls.append(u_rec)
+            await q_phase1.put({"type": "usage_update", "metrics": _build_metrics()})
         await q_phase1.put({"type": "proposal_ready", "proposal": rec})
         return rec
 
@@ -638,6 +723,7 @@ async def run_deliberation_stream(
     await closer_p1
 
     session["proposals"] = [proposals_map[s["seat_id"]] for s in seats if s["seat_id"] in proposals_map]
+    _sync_usage_into_session()
     storage.save_session_payload(session)
 
     healthy_seats: List[Dict[str, Any]] = []
@@ -671,9 +757,10 @@ async def run_deliberation_stream(
         }
         session["synthesis"] = syn_rec
         session["status"] = "error"
-        session["metrics"]["total_tokens"] = total_tokens
-        session["metrics"]["total_calls"] = total_calls
-        session["metrics"]["duration_sec"] = round(time.perf_counter() - t_start, 2)
+        m = _sync_usage_into_session()
+        if not any_live:
+            m["total_tokens"] = total_tokens
+            m["total_calls"] = total_calls
         storage.save_session_payload(session)
         yield {"type": "synthesis_ready", "synthesis": syn_rec}
         yield {"type": "session_complete", "session_id": session_id, "metrics": session["metrics"], "consensus_index": 0, "kendalls_w": 0}
@@ -697,9 +784,10 @@ async def run_deliberation_stream(
         }
         session["synthesis"] = syn_rec
         session["status"] = "completed"
-        session["metrics"]["total_tokens"] = total_tokens
-        session["metrics"]["total_calls"] = total_calls
-        session["metrics"]["duration_sec"] = round(time.perf_counter() - t_start, 2)
+        m = _sync_usage_into_session()
+        if not any_live:
+            m["total_tokens"] = total_tokens
+            m["total_calls"] = total_calls
         storage.save_session_payload(session)
         yield {"type": "synthesis_ready", "synthesis": syn_rec}
         yield {"type": "session_complete", "session_id": session_id, "metrics": session["metrics"], "consensus_index": 100, "kendalls_w": 1.0}
@@ -772,6 +860,10 @@ async def run_deliberation_stream(
             "failed": failed,
             "error": res.error or "",
         }
+        u_rec = _make_usage_record("critique", sid, seat["effective_provider"], seat["effective_model"], res)
+        if u_rec:
+            usage_calls.append(u_rec)
+            await q_phase2.put({"type": "usage_update", "metrics": _build_metrics()})
         await q_phase2.put({"type": "review_ready", "review": rec})
         return rec
 
@@ -934,6 +1026,10 @@ async def run_deliberation_stream(
                         "failed": False,
                         "error": "",
                     }
+                u_rec = _make_usage_record("rebuttal", sid, seat["effective_provider"], seat["effective_model"], res)
+                if u_rec:
+                    usage_calls.append(u_rec)
+                    await q_reb.put({"type": "usage_update", "metrics": _build_metrics()})
                 await q_reb.put({"type": "rebuttal_ready", "round_num": round_idx, "turn": turn_rec})
                 return turn_rec
 
@@ -1048,6 +1144,10 @@ async def run_deliberation_stream(
                     "failed": False,
                     "error": "",
                 }
+            u_rec = _make_usage_record("vote", sid, seat["effective_provider"], seat["effective_model"], res)
+            if u_rec:
+                usage_calls.append(u_rec)
+                await q_vote.put({"type": "usage_update", "metrics": _build_metrics()})
             await q_vote.put({"type": "vote_ready", "vote": v_rec})
             return v_rec
 
@@ -1219,6 +1319,10 @@ async def run_deliberation_stream(
                 break
             yield ev
         arb_res = await arb_task
+        u_rec = _make_usage_record("synthesize", "arbiter", cand_ep[0], cand_ep[1], arb_res)
+        if u_rec:
+            usage_calls.append(u_rec)
+            yield {"type": "usage_update", "metrics": _build_metrics()}
         if not arb_res.error and arb_res.content.strip():
             break
 
@@ -1246,10 +1350,10 @@ async def run_deliberation_stream(
     }
     session["synthesis"] = synthesis_record
     session["status"] = "partial_error" if syn_failed else "completed"
-    duration_sec = round(time.perf_counter() - t_start, 2)
-    session["metrics"]["total_tokens"] = total_tokens
-    session["metrics"]["total_calls"] = total_calls
-    session["metrics"]["duration_sec"] = duration_sec
+    m = _sync_usage_into_session()
+    if not any_live:
+        m["total_tokens"] = total_tokens
+        m["total_calls"] = total_calls
     storage.save_session_payload(session)
 
     yield {"type": "synthesis_ready", "synthesis": synthesis_record}

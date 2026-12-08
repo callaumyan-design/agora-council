@@ -429,11 +429,21 @@ func (s *Storage) CreateSession(question, ctx, mode string, liveMode bool, seats
 		"final_scoreboard":   nil,
 		"synthesis":          nil,
 		"metrics": map[string]any{
-			"total_tokens":      0,
-			"total_calls":       0,
-			"duration_sec":      0.0,
-			"convergence_curve": []any{},
+			"total_tokens":       0,
+			"input_tokens":       0,
+			"output_tokens":      0,
+			"cache_read_tokens":  0,
+			"cache_write_tokens": 0,
+			"reasoning_tokens":   0,
+			"total_calls":        0,
+			"estimated_cost_usd": 0.0,
+			"estimated_cost_cny": 0.0,
+			"api_cost_usd":       0.0,
+			"sub_cost_usd":       0.0,
+			"duration_sec":       0.0,
+			"convergence_curve":  []any{},
 		},
+		"usage_calls": []any{},
 		"created_at": now,
 		"updated_at": now,
 	}
@@ -516,18 +526,41 @@ func (s *Storage) ListSessions(limit int) []map[string]any {
 				kw = f
 			}
 		}
+		var totTokens int
+		var estCostUsd, estCostCny float64
+		if m, ok := obj["metrics"].(map[string]any); ok && m != nil {
+			totTokens = asIntUsage(m["total_tokens"])
+			estCostUsd = parseFloatLoose(m["estimated_cost_usd"])
+			estCostCny = parseFloatLoose(m["estimated_cost_cny"])
+		}
+		if estCostUsd == 0 {
+			if live, _ := obj["live_mode"].(bool); live {
+				calls := ExtractSessionUsageCalls(obj)
+				if len(calls) > 0 {
+					sum := ComputeSessionCostSummary(calls, FallbackUsdCny)
+					if totTokens == 0 {
+						totTokens = asIntUsage(sum["total_tokens"])
+					}
+					estCostUsd = parseFloatLoose(sum["estimated_cost_usd"])
+					estCostCny = parseFloatLoose(sum["estimated_cost_cny"])
+				}
+			}
+		}
 		list = append(list, map[string]any{
-			"session_id":        obj["session_id"],
-			"title":             obj["title"],
-			"question":          obj["question"],
-			"mode":              obj["mode"],
-			"status":            obj["status"],
-			"live_mode":         obj["live_mode"],
-			"consensus_index":   cIdx,
-			"kendalls_w":        kw,
-			"parent_session_id": obj["parent_session_id"],
-			"created_at":        obj["created_at"],
-			"updated_at":        obj["updated_at"],
+			"session_id":         obj["session_id"],
+			"title":              obj["title"],
+			"question":           obj["question"],
+			"mode":               obj["mode"],
+			"status":             obj["status"],
+			"live_mode":          obj["live_mode"],
+			"consensus_index":    cIdx,
+			"kendalls_w":         kw,
+			"total_tokens":       totTokens,
+			"estimated_cost_usd": estCostUsd,
+			"estimated_cost_cny": estCostCny,
+			"parent_session_id":  obj["parent_session_id"],
+			"created_at":         obj["created_at"],
+			"updated_at":         obj["updated_at"],
 		})
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -537,6 +570,30 @@ func (s *Storage) ListSessions(limit int) []map[string]any {
 		list = list[:limit]
 	}
 	return list
+}
+
+func (s *Storage) LoadAllSessionPayloads() []map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries, err := os.ReadDir(s.sessionsDir)
+	if err != nil {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.sessionsDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			out = append(out, obj)
+		}
+	}
+	return out
 }
 
 func (s *Storage) DeleteSession(sid string) bool {
@@ -551,7 +608,15 @@ func ExportSessionMarkdown(sess map[string]any) string {
 	sb.WriteString("# 枢机决策白皮书：" + title + "\n\n")
 	sb.WriteString("- **会话 ID**：`" + asString(sess["session_id"]) + "`\n")
 	sb.WriteString("- **决策协议**：" + asString(sess["mode"]) + "\n")
-	sb.WriteString("- **生成时间**：" + asString(sess["updated_at"]) + "\n\n")
+	sb.WriteString("- **生成时间**：" + asString(sess["updated_at"]) + "\n")
+	if m, ok := sess["metrics"].(map[string]any); ok && m != nil {
+		if tok := asIntUsage(m["total_tokens"]); tok > 0 {
+			cny := parseFloatLoose(m["estimated_cost_cny"])
+			usd := parseFloatLoose(m["estimated_cost_usd"])
+			sb.WriteString(fmt.Sprintf("- **Token 消耗与估算费用**：`%d` tokens（估算 ¥%.4f / $%.4f）\n", tok, cny, usd))
+		}
+	}
+	sb.WriteString("\n")
 	sb.WriteString("## 一、核心决策命题\n\n" + asString(sess["question"]) + "\n")
 	if ctx := asString(sess["context"]); ctx != "" {
 		sb.WriteString("\n### 补充背景与约束条件\n\n" + ctx + "\n")

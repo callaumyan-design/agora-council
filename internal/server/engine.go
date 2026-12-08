@@ -182,13 +182,13 @@ func refineSeatRolesWithCoordinator(
 	question, ctxText string,
 	endpoints map[string]ResolvedEndpoint,
 	bridge *BridgeHub,
-) []SeatConfig {
+) ([]SeatConfig, *UsageCallRecord) {
 	if ctx.Err() != nil {
-		return seats
+		return seats, nil
 	}
 	coordEP := pickCoordinatorEndpoint(seats, endpoints)
 	if coordEP == nil {
-		return seats
+		return seats, nil
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, 18*time.Second)
@@ -204,12 +204,34 @@ func refineSeatRolesWithCoordinator(
 		question, ctxText, strings.Join(seatDesc, "\n"), strings.Join(coreAutoStances, ", "),
 	)
 	res := CallLiveModel(cctx, *coordEP, sysP, usrP, 0.2, 2048, nil, bridge)
+	var coordUsage *UsageCallRecord
+	if res.Tokens > 0 || res.InputTokens > 0 || res.OutputTokens > 0 {
+		tot := res.InputTokens + res.OutputTokens + res.CacheReadTokens + res.CacheWriteTokens
+		if tot == 0 {
+			tot = res.Tokens
+		}
+		coordUsage = &UsageCallRecord{
+			TsMs:        time.Now().UnixMilli(),
+			Phase:       "assign_roles",
+			SeatID:      "coordinator",
+			Provider:    coordEP.Provider,
+			Model:       coordEP.Model,
+			BillingMode: ClassifyBillingMode(coordEP.Provider),
+			Input:       res.InputTokens,
+			Output:      res.OutputTokens,
+			CacheRead:   res.CacheReadTokens,
+			CacheWrite:  res.CacheWriteTokens,
+			Reasoning:   res.ReasoningTokens,
+			Total:       tot,
+			Exact:       res.ExactUsage,
+		}
+	}
 	if res.Error != "" || strings.TrimSpace(res.Content) == "" {
-		return seats
+		return seats, coordUsage
 	}
 	parsed := parseRoleAssignmentJSON(res.Content)
 	if len(parsed) == 0 {
-		return seats
+		return seats, coordUsage
 	}
 	usedLive := map[string]bool{}
 	for i := range seats {
@@ -239,7 +261,7 @@ func refineSeatRolesWithCoordinator(
 			seats[i].StancePrompt = stMeta.Prompt
 		}
 	}
-	return seats
+	return seats, coordUsage
 }
 
 // AutoAssignSeatRoles assigns distinct, complementary, domain-aware roles to seats when auto-assignment is requested.
@@ -255,7 +277,7 @@ func AutoAssignSeatRoles(
 	if !assigned || mode == "red_blue" {
 		return seats, assigned
 	}
-	seats = refineSeatRolesWithCoordinator(ctx, seats, question, ctxText, endpoints, bridge)
+	seats, _ = refineSeatRolesWithCoordinator(ctx, seats, question, ctxText, endpoints, bridge)
 	return seats, true
 }
 
@@ -394,10 +416,15 @@ func executeTurn(
 			finalTxt = demoFn()
 		}
 		simulateStream(finalTxt, onChunk)
+		inTok := EstimateTextTokens(combined)
+		outTok := EstimateTextTokens(finalTxt)
 		return LLMResult{
-			Content:   finalTxt,
-			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Tokens:    maxInt(1, len(finalTxt)/3),
+			Content:      finalTxt,
+			LatencyMs:    int(time.Since(t0).Milliseconds()),
+			Tokens:       maxInt(1, inTok+outTok),
+			InputTokens:  inTok,
+			OutputTokens: outTok,
+			ExactUsage:   false,
 		}
 	}
 
@@ -507,14 +534,83 @@ func RunDeliberation(
 		emit(ev)
 	}
 
+	var usageMu sync.Mutex
+	var usageCalls []UsageCallRecord
+	activeUsdCny := NewTokenCostService(storage.DataDir()).GetCachedOrFallbackRate().UsdToCny
+	var convergenceCurve []map[string]any
+
+	buildMetrics := func() map[string]any {
+		usageMu.Lock()
+		cp := make([]UsageCallRecord, len(usageCalls))
+		copy(cp, usageCalls)
+		usageMu.Unlock()
+		m := ComputeSessionCostSummary(cp, activeUsdCny)
+		m["duration_sec"] = math.Round(time.Since(tStart).Seconds()*100) / 100
+		m["convergence_curve"] = convergenceCurve
+		return m
+	}
+
+	syncUsageIntoSession := func() map[string]any {
+		usageMu.Lock()
+		cp := make([]UsageCallRecord, len(usageCalls))
+		copy(cp, usageCalls)
+		usageMu.Unlock()
+		raw := make([]any, len(cp))
+		for i, c := range cp {
+			raw[i] = c
+		}
+		sess["usage_calls"] = raw
+		m := buildMetrics()
+		sess["metrics"] = m
+		return m
+	}
+
+	recordUsage := func(phase, seatID, provider, model string, res LLMResult) {
+		bm := ClassifyBillingMode(provider)
+		if bm == "demo" {
+			return
+		}
+		inT := res.InputTokens
+		outT := res.OutputTokens
+		crT := res.CacheReadTokens
+		cwT := res.CacheWriteTokens
+		rT := res.ReasoningTokens
+		tot := inT + outT + crT + cwT
+		if tot == 0 && res.Tokens > 0 {
+			outT = maxInt(1, res.Tokens/2)
+			inT = maxInt(0, res.Tokens-outT)
+			tot = inT + outT
+		}
+		if tot <= 0 {
+			return
+		}
+		rec := UsageCallRecord{
+			TsMs:        time.Now().UnixMilli(),
+			Phase:       phase,
+			SeatID:      seatID,
+			Provider:    provider,
+			Model:       model,
+			BillingMode: bm,
+			Input:       inT,
+			Output:      outT,
+			CacheRead:   crT,
+			CacheWrite:  cwT,
+			Reasoning:   rT,
+			Total:       tot,
+			Exact:       res.ExactUsage,
+		}
+		usageMu.Lock()
+		usageCalls = append(usageCalls, rec)
+		usageMu.Unlock()
+		safeEmit(map[string]any{"type": "usage_update", "metrics": buildMetrics()})
+	}
+
 	abortIfCanceled := func() bool {
 		if ctx.Err() == nil {
 			return false
 		}
 		sess["status"] = "cancelled"
-		sess["metrics"] = map[string]any{
-			"duration_sec": math.Round(time.Since(tStart).Seconds()*100) / 100,
-		}
+		syncUsageIntoSession()
 		storage.SaveSession(sess)
 		safeEmit(map[string]any{
 			"type":       "session_aborted",
@@ -538,11 +634,19 @@ func RunDeliberation(
 			"title":    "准备中 · 自动分配讨论视角",
 			"subtitle": "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…",
 		})
-		seats = refineSeatRolesWithCoordinator(ctx, seats, req.Question, effCtx, endpoints, bridge)
+		var coordUsage *UsageCallRecord
+		seats, coordUsage = refineSeatRolesWithCoordinator(ctx, seats, req.Question, effCtx, endpoints, bridge)
+		if coordUsage != nil && coordUsage.BillingMode != "demo" && coordUsage.Total > 0 {
+			usageMu.Lock()
+			usageCalls = append(usageCalls, *coordUsage)
+			usageMu.Unlock()
+			safeEmit(map[string]any{"type": "usage_update", "metrics": buildMetrics()})
+		}
 		for i := range seats {
 			aliasToSeat[seats[i].Alias] = seats[i]
 		}
 		sess["seats"] = seats
+		syncUsageIntoSession()
 		storage.SaveSession(sess)
 	}
 	if rolesAutoAssigned {
@@ -554,7 +658,6 @@ func RunDeliberation(
 
 	totalTokens := 0
 	totalCalls := 0
-	var convergenceCurve []map[string]any
 
 	// PHASE 1: INDEPENDENT PROPOSALS
 	safeEmit(map[string]any{
@@ -605,6 +708,7 @@ func RunDeliberation(
 			totalTokens += res.Tokens
 			totalCalls++
 			p1Mu.Unlock()
+			recordUsage("propose", st.SeatID, st.EffectiveProvider, st.EffectiveModel, res)
 			safeEmit(map[string]any{"type": "proposal_ready", "proposal": rec})
 		}(i, seat)
 	}
@@ -628,6 +732,7 @@ func RunDeliberation(
 	}
 	sort.Strings(healthyAliases)
 	sess["proposals"] = proposalsList
+	syncUsageIntoSession()
 	storage.SaveSession(sess)
 
 	if abortIfCanceled() {
@@ -643,11 +748,13 @@ func RunDeliberation(
 			"arbiter_name": "系统诊断提示", "provider": "error", "model": "",
 			"content": errBody, "latency_ms": 0, "tokens": 0, "failed": true,
 		}
-		dur := math.Round(time.Since(tStart).Seconds()*100) / 100
-		metrics := map[string]any{"total_tokens": totalTokens, "total_calls": totalCalls, "duration_sec": dur, "convergence_curve": convergenceCurve}
 		sess["synthesis"] = synRec
 		sess["status"] = "error"
-		sess["metrics"] = metrics
+		metrics := syncUsageIntoSession()
+		if !anyLive {
+			metrics["total_tokens"] = totalTokens
+			metrics["total_calls"] = totalCalls
+		}
 		storage.SaveSession(sess)
 		safeEmit(map[string]any{"type": "synthesis_ready", "synthesis": synRec})
 		safeEmit(map[string]any{"type": "session_complete", "session_id": sessionID, "metrics": metrics, "consensus_index": 0, "kendalls_w": 0})
@@ -666,11 +773,13 @@ func RunDeliberation(
 			"provider":     onlySeat.EffectiveProvider, "model": onlySeat.EffectiveModel,
 			"content": note, "latency_ms": 0, "tokens": 0,
 		}
-		dur := math.Round(time.Since(tStart).Seconds()*100) / 100
-		metrics := map[string]any{"total_tokens": totalTokens, "total_calls": totalCalls, "duration_sec": dur, "convergence_curve": convergenceCurve}
 		sess["synthesis"] = synRec
 		sess["status"] = "completed"
-		sess["metrics"] = metrics
+		metrics := syncUsageIntoSession()
+		if !anyLive {
+			metrics["total_tokens"] = totalTokens
+			metrics["total_calls"] = totalCalls
+		}
 		storage.SaveSession(sess)
 		safeEmit(map[string]any{"type": "synthesis_ready", "synthesis": synRec})
 		safeEmit(map[string]any{"type": "session_complete", "session_id": sessionID, "metrics": metrics, "consensus_index": 100, "kendalls_w": 1.0})
@@ -739,6 +848,7 @@ func RunDeliberation(
 			totalTokens += res.Tokens
 			totalCalls++
 			p2Mu.Unlock()
+			recordUsage("critique", st.SeatID, st.EffectiveProvider, st.EffectiveModel, res)
 			safeEmit(map[string]any{"type": "review_ready", "review": rec})
 		}(i, seat)
 	}
@@ -890,6 +1000,7 @@ func RunDeliberation(
 					totalTokens += res.Tokens
 					totalCalls++
 					rMu.Unlock()
+					recordUsage("rebuttal", st.SeatID, st.EffectiveProvider, st.EffectiveModel, res)
 					safeEmit(map[string]any{"type": "rebuttal_ready", "round_num": roundIdx, "turn": tRec})
 				}(i, seat, rNum)
 			}
@@ -990,6 +1101,7 @@ func RunDeliberation(
 				totalTokens += res.Tokens
 				totalCalls++
 				vMu.Unlock()
+				recordUsage("vote", st.SeatID, st.EffectiveProvider, st.EffectiveModel, res)
 				safeEmit(map[string]any{"type": "vote_ready", "vote": vRec})
 			}(i, seat)
 		}
@@ -1158,6 +1270,7 @@ func RunDeliberation(
 			func(delta string) { safeEmit(map[string]any{"type": "synthesis_stream", "delta": delta}) },
 			0, bridge, relay,
 		)
+		recordUsage("synthesize", "arbiter", cand.ep.Provider, cand.ep.Model, arbRes)
 		if arbRes.Error == "" && strings.TrimSpace(arbRes.Content) != "" {
 			break
 		}
@@ -1187,18 +1300,16 @@ func RunDeliberation(
 		"latency_ms": arbRes.LatencyMs, "tokens": arbRes.Tokens,
 		"failed": synFailed, "error": arbRes.Error,
 	}
-	dur := math.Round(time.Since(tStart).Seconds()*100) / 100
-	metrics := map[string]any{
-		"total_tokens":      totalTokens,
-		"total_calls":       totalCalls,
-		"duration_sec":      dur,
-		"convergence_curve": convergenceCurve,
-	}
 	sess["synthesis"] = synRec
 	if synFailed {
 		sess["status"] = "partial_error"
 	} else {
 		sess["status"] = "completed"
+	}
+	metrics := syncUsageIntoSession()
+	if !anyLive {
+		metrics["total_tokens"] = totalTokens
+		metrics["total_calls"] = totalCalls
 	}
 	sess["metrics"] = metrics
 	storage.SaveSession(sess)

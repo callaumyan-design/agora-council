@@ -26,6 +26,14 @@ import {
   renderConvergenceSVG,
   renderMarkdown,
 } from "./render.js";
+import {
+  createTokenCostController,
+  formatCompactTokens,
+  formatMoney,
+  getPreferredCurrency,
+} from "./token_cost.js";
+
+let tokenCostCtrl = null;
 
 const state = {
   catalog: { providers: {}, stances: {}, templates: [] },
@@ -182,6 +190,8 @@ async function init() {
 
     if (window.location.hash === "#/settings") {
       openSettingsPage();
+    } else if (window.location.hash === "#/usage") {
+      openUsagePage();
     }
   } catch (err) {
     el("engine-status-text").textContent = `初始化异常: ${err.message}`;
@@ -374,7 +384,9 @@ function stopCurrentLiveDeliberation() {
 }
 
 function switchView(viewName) {
-  if (viewName === "settings" && state.currentView !== "settings") {
+  const isAux = viewName === "settings" || viewName === "usage";
+  const wasAux = state.currentView === "settings" || state.currentView === "usage";
+  if (isAux && !wasAux) {
     state.lastNonSettingsView = {
       view: state.currentView,
       viewingLive: state.viewingLive,
@@ -385,8 +397,11 @@ function switchView(viewName) {
   el("compose-view").hidden = viewName !== "compose";
   el("deliberation-view").hidden = viewName !== "deliberation";
   el("settings-view").hidden = viewName !== "settings";
-  el("btn-back-compose").hidden = viewName !== "settings";
+  const usageView = el("usage-view");
+  if (usageView) usageView.hidden = viewName !== "usage";
+  el("btn-back-compose").hidden = !isAux;
   el("btn-open-settings").classList.toggle("active", viewName === "settings");
+  el("btn-open-usage")?.classList.toggle("active", viewName === "usage");
   if (viewName !== "deliberation") {
     el("topbar-export-actions").hidden = true;
   } else if (state.viewingLive && state.liveRun?.done && state.liveRun?.sessionId) {
@@ -400,8 +415,12 @@ function switchView(viewName) {
     if (window.location.hash !== "#/settings") {
       history.replaceState(null, "", "#/settings");
     }
+  } else if (viewName === "usage") {
+    if (window.location.hash !== "#/usage") {
+      history.replaceState(null, "", "#/usage");
+    }
   } else {
-    if (window.location.hash === "#/settings") {
+    if (window.location.hash === "#/settings" || window.location.hash === "#/usage") {
       history.replaceState(null, "", "#");
     }
     if (viewName === "compose") {
@@ -411,6 +430,14 @@ function switchView(viewName) {
     }
   }
   syncLiveNavigationUI();
+}
+
+function openUsagePage(force = false) {
+  switchView("usage");
+  if (!tokenCostCtrl && el("usage-view")) {
+    tokenCostCtrl = createTokenCostController(el("usage-view"));
+  }
+  tokenCostCtrl?.open(force);
 }
 
 async function openSettingsPage() {
@@ -462,6 +489,8 @@ function bindStaticEvents() {
   });
 
   el("btn-open-settings").addEventListener("click", () => openSettingsPage());
+  el("btn-open-usage")?.addEventListener("click", () => openUsagePage(false));
+  el("kpi-cost-btn")?.addEventListener("click", () => openUsagePage(false));
   el("btn-engine-pill").addEventListener("click", () => openSettingsPage());
   el("btn-goto-settings-inline").addEventListener("click", () => openSettingsPage());
   el("btn-back-compose").addEventListener("click", () => {
@@ -1115,6 +1144,14 @@ function renderSessionList() {
           : s.status === "error"
             ? "调用失败"
             : `排序一致 ${s.consensus_index || 0}%`;
+      const cur = tokenCostCtrl ? tokenCostCtrl.getCurrency() : getPreferredCurrency();
+      const costHint =
+        s.live_mode && s.total_tokens > 0
+          ? `<span>·</span><span class="session-cost-chip">${escapeHtml(formatCompactTokens(s.total_tokens))}</span>` +
+            (s.estimated_cost_usd > 0
+              ? `<span class="session-cost-val">${escapeHtml(formatMoney(s.estimated_cost_usd, cur, s.estimated_cost_usd > 0 && s.estimated_cost_cny > 0 ? s.estimated_cost_cny / s.estimated_cost_usd : 7.1))}</span>`
+              : "")
+          : "";
       return `
         <div class="session-item ${activeCls}" data-sid="${escapeHtml(s.session_id)}" role="button" tabindex="0">
           <div class="session-item-title">${escapeHtml(s.title)}</div>
@@ -1122,6 +1159,7 @@ function renderSessionList() {
             <span>${escapeHtml(modeTag)}</span>
             <span>·</span>
             <span>${escapeHtml(statusSuffix)}</span>
+            ${costHint}
           </div>
           <button type="button" class="session-delete-btn" data-del="${escapeHtml(s.session_id)}" title="删除此档案">✕</button>
         </div>
@@ -1190,6 +1228,8 @@ function resetDeliberationDOM(question, context, mode) {
   }
   el("dossier-container").hidden = true;
   el("dossier-kpis").hidden = true;
+  const costBtn = el("kpi-cost-btn");
+  if (costBtn) costBtn.hidden = true;
   el("dossier-markdown").innerHTML = "";
   el("telemetry-section").hidden = true;
   el("followup-form").hidden = true;
@@ -1469,9 +1509,9 @@ function syncLiveNavigationUI() {
   const startBtn = el("btn-start-deliberation");
   if (startBtn) startBtn.disabled = active;
 
-  // Dynamic Settings back button text
+  // Dynamic Settings / Usage back button text
   const backBtn = el("btn-back-compose");
-  if (backBtn && state.currentView === "settings") {
+  if (backBtn && (state.currentView === "settings" || state.currentView === "usage")) {
     const prev = state.lastNonSettingsView || {};
     if (active && prev.viewingLive) {
       backBtn.textContent = "← 返回正在进行的讨论";
@@ -1770,8 +1810,11 @@ function hydrateLiveRunDOM(run) {
   }
 
   switchInspectorTab(run.activeTab || "propose");
+  if (run.liveMetrics || run.finalMetrics) {
+    renderSessionCostBadge(run.finalMetrics || run.liveMetrics, run.liveMode);
+  }
   if (run.done && run.sessionId) {
-    enablePostSessionActions(run.sessionId, run.finalConsensus, run.finalKendall);
+    enablePostSessionActions(run.sessionId, run.finalConsensus, run.finalKendall, run.finalMetrics);
   }
 }
 
@@ -2185,6 +2228,14 @@ function handleStreamEvent(evt) {
       return;
     }
 
+    case "usage_update": {
+      run.liveMetrics = evt.metrics || null;
+      if (live && run.liveMetrics) {
+        renderSessionCostBadge(run.liveMetrics, run.liveMode);
+      }
+      return;
+    }
+
     case "session_aborted": {
       run.aborted = true;
       run.active = false;
@@ -2233,7 +2284,10 @@ function handleStreamEvent(evt) {
           state.convergenceCurve = [...run.convergenceCurve];
           renderTelemetryPanels(run.scoreboard, "最终共识");
         }
-        enablePostSessionActions(evt.session_id, evt.consensus_index, evt.kendalls_w);
+        enablePostSessionActions(evt.session_id, evt.consensus_index, evt.kendalls_w, evt.metrics);
+      }
+      if (state.currentView === "usage" && tokenCostCtrl) {
+        tokenCostCtrl.refreshIfVisible(true);
       }
       syncLiveNavigationUI();
       return;
@@ -2255,7 +2309,48 @@ function renderTelemetryPanels(scoreboard, badgeText) {
   el("kpi-kendall-val").textContent = String(scoreboard.kendalls_w);
 }
 
-function enablePostSessionActions(sessionId, consensusIdx, kendallsW) {
+function renderSessionCostBadge(metrics, liveMode) {
+  const costBtn = el("kpi-cost-btn");
+  const costVal = el("kpi-cost-val");
+  if (!metrics || !liveMode || !(metrics.total_tokens > 0)) {
+    if (costBtn) costBtn.hidden = true;
+    return;
+  }
+  const cur = tokenCostCtrl ? tokenCostCtrl.getCurrency() : getPreferredCurrency();
+  const usd = Number(metrics.estimated_cost_usd || 0);
+  const cny = Number(metrics.estimated_cost_cny || 0);
+  const rate = usd > 0 && cny > 0 ? cny / usd : 7.1;
+  const tokStr = formatCompactTokens(metrics.total_tokens);
+  const moneyStr = usd > 0 ? formatMoney(usd, cur, rate) : "¥0.00";
+  if (costBtn && costVal) {
+    costBtn.hidden = false;
+    costVal.textContent = `${tokStr} · ${moneyStr}`;
+    const tipParts = [
+      `输入 ${metrics.input_tokens || 0} / 输出 ${metrics.output_tokens || 0}`,
+      metrics.cache_read_tokens ? `缓存读 ${metrics.cache_read_tokens}` : "",
+      metrics.api_cost_usd > 0 ? `API 计费 ${formatMoney(metrics.api_cost_usd, cur, rate)}` : "",
+      metrics.sub_cost_usd > 0 ? `订阅折算 ${formatMoney(metrics.sub_cost_usd, cur, rate)}` : "",
+      "点击打开「用量与费用」详情",
+    ].filter(Boolean);
+    costBtn.title = tipParts.join(" · ");
+  }
+  const metaNode = el("active-session-meta");
+  if (metaNode) {
+    let pill = metaNode.querySelector("#active-cost-pill");
+    if (!pill) {
+      pill = document.createElement("button");
+      pill.id = "active-cost-pill";
+      pill.type = "button";
+      pill.className = "alias-pill cost-meta-pill";
+      pill.addEventListener("click", () => openUsagePage(false));
+      metaNode.appendChild(pill);
+    }
+    pill.textContent = `💰 ${tokStr} tok · ${moneyStr}`;
+    pill.title = costBtn?.title || "点击查看用量与费用明细";
+  }
+}
+
+function enablePostSessionActions(sessionId, consensusIdx, kendallsW, metrics = null) {
   el("followup-form").hidden = false;
   el("topbar-export-actions").hidden = false;
   el("link-export-md").href = `/api/sessions/${encodeURIComponent(sessionId)}/export.md`;
@@ -2264,6 +2359,9 @@ function enablePostSessionActions(sessionId, consensusIdx, kendallsW) {
     el("dossier-kpis").hidden = false;
     el("kpi-consensus-val").textContent = `${consensusIdx}%`;
     el("kpi-kendall-val").textContent = String(kendallsW ?? "--");
+  }
+  if (metrics) {
+    renderSessionCostBadge(metrics, true);
   }
 }
 
@@ -2474,7 +2572,10 @@ async function loadHistoricalSession(sessionId) {
     el("dossier-markdown").innerHTML = renderMarkdown(sess.synthesis.content);
   }
 
-  enablePostSessionActions(sess.session_id, sb?.consensus_index, sb?.kendalls_w);
+  enablePostSessionActions(sess.session_id, sb?.consensus_index, sb?.kendalls_w, sess.live_mode ? sess.metrics : null);
+  if (sess.live_mode && sess.metrics) {
+    renderSessionCostBadge(sess.metrics, true);
+  }
 }
 
 /* ==========================================================================

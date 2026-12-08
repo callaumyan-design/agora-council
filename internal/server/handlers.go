@@ -21,6 +21,7 @@ type AppServer struct {
 	Storage      *Storage
 	Bridge       *BridgeHub
 	Relay        *ManualRelayBroker
+	TokenCost    *TokenCostService
 	StaticFS     fs.FS
 	BridgeScript string
 	DesktopApp   bool
@@ -39,6 +40,7 @@ func NewAppServerWithOptions(storage *Storage, staticRoot fs.FS, bridgeScript st
 		Storage:      storage,
 		Bridge:       NewBridgeHub(storage.BridgeToken()),
 		Relay:        NewManualRelayBroker(),
+		TokenCost:    NewTokenCostService(storage.DataDir()),
 		StaticFS:     subStatic,
 		BridgeScript: bridgeScript,
 		DesktopApp:   opts.DesktopApp,
@@ -48,6 +50,7 @@ func NewAppServerWithOptions(storage *Storage, staticRoot fs.FS, bridgeScript st
 	mux.HandleFunc("/api/health", srv.handleHealth)
 	mux.HandleFunc("/api/catalog", srv.handleCatalog)
 	mux.HandleFunc("/api/settings", srv.handleSettings)
+	mux.HandleFunc("/api/token-cost/report", srv.handleTokenCostReport)
 	mux.HandleFunc("/api/system/pick-file", srv.handlePickFile)
 	mux.HandleFunc("/api/subscription/status", srv.handleSubscriptionStatus)
 	mux.HandleFunc("/api/subscription/test", srv.handleSubscriptionTest)

@@ -41,6 +41,14 @@
           </span>
           <span id="rail-conn-badge" class="rail-badge">0</span>
         </button>
+
+        <button id="btn-open-usage" type="button" class="rail-nav-item">
+          <span class="rail-nav-left">
+            <span aria-hidden="true">💰</span>
+            <span>用量与费用</span>
+          </span>
+          <span id="rail-cost-badge" class="rail-badge" hidden></span>
+        </button>
       </div>
 
       <div class="rail-section-label">历史决策</div>
@@ -50,7 +58,7 @@
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
         </button>
-        <span id="app-version-tag" class="rail-version">v2.4.1</span>
+        <span id="app-version-tag" class="rail-version">v2.5.0</span>
       </div>
     </aside>
 
@@ -251,6 +259,10 @@
                   <span class="kpi-label">Kendall's W</span>
                   <span id="kpi-kendall-val" class="kpi-value">--</span>
                 </div>
+                <button id="kpi-cost-btn" type="button" class="kpi-item kpi-cost-btn" hidden title="点击查看全部用量与费用明细">
+                  <span class="kpi-label">本场消耗</span>
+                  <span id="kpi-cost-val" class="kpi-value kpi-cost-val">--</span>
+                </button>
               </div>
             </div>
             <div id="dossier-markdown" class="md-prose"></div>
@@ -449,6 +461,9 @@
             </div>
           </details>
         </section>
+
+        <!-- VIEW D: Dedicated Token Usage & Cost Metering Page (dshx-token-cost style) -->
+        <section id="usage-view" class="settings-page usage-page" hidden aria-labelledby="usage-heading"></section>
       </main>
     </div>
   </div>

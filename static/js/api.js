@@ -95,6 +95,13 @@ export async function removeSession(sessionId) {
   return res.ok;
 }
 
+export async function fetchTokenCostReport(queryStr, force = false) {
+  const url = `/api/token-cost/report?${queryStr}${force ? "&force=1" : ""}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 /**
  * Stream POST SSE events from `/api/deliberate/stream` or `/api/sessions/:id/followup/stream`.
  */

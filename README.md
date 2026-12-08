@@ -74,6 +74,14 @@
   - 同时提供终端单文件二进制：[`agoracouncil-macos-arm64`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-arm64) 与 [`agoracouncil-macos-intel`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-intel)。
 - **一键重构建全平台发行包**：执行 `./build_mac.sh` 或 `./build_exe.sh`。
 
+### Token 计费与用量统计（v2.5.0，参考 `dshx-token-cost`）
+
+- **独立「💰 用量与费用」面板 + 会话级实时消耗展示**：
+  - **严格四桶互斥统计**：流式接口自动请求 `stream_options.include_usage`（不兼容旧网关自动无感回退）与 Anthropic `message_start`/`message_delta`，精确区分 `输入（未缓存）`、`输出`、`缓存读`、`缓存写` 四项之和，推理/思考 token 单列展示不重复计费；同时自动回溯历史真实会话，离线演示沙盒不污染费用统计。
+  - **API 实付 vs 本机订阅折算价值**：清晰区分云端 API 估算花费与本机订阅 CLI（Codex / Claude Code / Antigravity）按官方 API 牌价折算的等价价值；内置多厂商价目表，通义千问、DeepSeek、智谱、Kimi 按官方人民币牌价直算不受汇率漂移影响，同时支持 `¥ 人民币` / `$ 美元` 实时切换与 24 小时磁盘缓存汇率（`open.er-api.com` → `frankfurter.app`）。
+  - **多平台余额直读 + 可视化图表**：支持自动查询 DeepSeek、OpenRouter、硅基流动账户余额；提供「当天 / 当月 / 7 天 / 14 天 / 30 天 / 90 天 / 自定义」区间筛选、按小时「时间线 / 24 小时分布」双轴堆叠图、可点击展开模型明细的每日用量表与多路由合并的按模型汇总表（固定百分比列宽，窄屏零横向溢出）。
+  - **每场讨论随处可见消耗**：讨论页顶部、综合结论 KPI 栏、侧栏历史记录与导出的 Markdown 白皮书均展示本场 Token 与估算费用，点击即可直达用量明细。
+
 ### 简洁工作台体验与真实讨论质量优化（v2.4.1）
 
 - **实时进度条与自由切换页面不丢进度**：

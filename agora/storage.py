@@ -336,10 +336,20 @@ class AgoraStorage:
             "synthesis": None,
             "metrics": {
                 "total_tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
                 "total_calls": 0,
+                "estimated_cost_usd": 0.0,
+                "estimated_cost_cny": 0.0,
+                "api_cost_usd": 0.0,
+                "sub_cost_usd": 0.0,
                 "duration_sec": 0.0,
                 "convergence_curve": [],
             },
+            "usage_calls": [],
             "created_at": now,
             "updated_at": now,
         }
@@ -406,18 +416,61 @@ class AgoraStorage:
             return json.loads(row["payload_json"])
 
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+        from .token_cost import FALLBACK_USD_CNY, compute_session_cost_summary, extract_session_usage_calls
+
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT session_id, title, question, mode, status, live_mode,
-                       consensus_index, kendalls_w, parent_session_id, created_at, updated_at
+                       consensus_index, kendalls_w, parent_session_id, payload_json, created_at, updated_at
                 FROM sessions
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                raw_json = item.pop("payload_json", "")
+                tot_tokens = 0
+                est_usd = 0.0
+                est_cny = 0.0
+                if raw_json:
+                    try:
+                        obj = json.loads(raw_json)
+                        m = obj.get("metrics") or {}
+                        tot_tokens = int(m.get("total_tokens", 0) or 0)
+                        est_usd = float(m.get("estimated_cost_usd", 0.0) or 0.0)
+                        est_cny = float(m.get("estimated_cost_cny", 0.0) or 0.0)
+                        if est_usd == 0.0 and obj.get("live_mode"):
+                            calls = extract_session_usage_calls(obj)
+                            if calls:
+                                summary = compute_session_cost_summary(calls, FALLBACK_USD_CNY)
+                                if tot_tokens == 0:
+                                    tot_tokens = int(summary["total_tokens"])
+                                est_usd = float(summary["estimated_cost_usd"])
+                                est_cny = float(summary["estimated_cost_cny"])
+                    except Exception:
+                        pass
+                item["total_tokens"] = tot_tokens
+                item["estimated_cost_usd"] = est_usd
+                item["estimated_cost_cny"] = est_cny
+                out.append(item)
+            return out
+
+    def load_all_session_payloads(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM sessions ORDER BY created_at DESC").fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                try:
+                    obj = json.loads(r["payload_json"])
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    continue
+            return out
 
     def delete_session(self, session_id: str) -> bool:
         with self._connect() as conn:
@@ -446,6 +499,13 @@ def export_session_markdown(session: Dict[str, Any]) -> str:
         lines.append(
             f"- **最终共识指数**：**{final_sb.get('consensus_index')}%** "
             f"（{final_sb.get('consensus_label')} · Kendall's W = `{final_sb.get('kendalls_w')}`）"
+        )
+
+    metrics = session.get("metrics") or {}
+    if int(metrics.get("total_tokens", 0) or 0) > 0:
+        lines.append(
+            f"- **Token 消耗与估算费用**：`{int(metrics['total_tokens'])}` tokens"
+            f"（估算 ¥{float(metrics.get('estimated_cost_cny', 0.0)):.4f} / ${float(metrics.get('estimated_cost_usd', 0.0)):.4f}）"
         )
 
     lines.extend(["", "## 一、核心决策命题", "", session.get("question", "")])

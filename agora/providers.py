@@ -23,6 +23,12 @@ class LLMCallResult:
         model: str = "",
         latency_ms: int = 0,
         tokens: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        exact_usage: bool = False,
         routed_note: str = "",
         error: Optional[str] = None,
     ) -> None:
@@ -32,8 +38,33 @@ class LLMCallResult:
         self.model = model
         self.latency_ms = latency_ms
         self.tokens = tokens
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cache_read_tokens = cache_read_tokens
+        self.cache_write_tokens = cache_write_tokens
+        self.reasoning_tokens = reasoning_tokens
+        self.exact_usage = exact_usage
         self.routed_note = routed_note
         self.error = error
+
+
+def estimate_text_tokens(text: str) -> int:
+    """CJK-aware token count estimation (~1.5 tokens/CJK char, ~0.28 tokens/ASCII char)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    total = 0.0
+    for ch in cleaned:
+        total += 1.5 if ord(ch) >= 0x2E80 else 0.28
+    return max(1, int(total + 0.5))
+
+
+def _pos_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val)
+    return 0
 
 
 # OpenRouter / SiliconFlow automatic model mapping when routing another vendor's seat
@@ -229,13 +260,19 @@ async def stream_llm_completion(
                     on_chunk=on_chunk,
                     timeout_sec=max(timeout_sec, 180.0),
                 )
-            est_tokens = max(1, (len(content) + len(user_prompt)) // 3) if content else 0
+            in_toks = estimate_text_tokens(f"{system_prompt}\n{user_prompt}")
+            out_toks = estimate_text_tokens(content)
+            if err and out_toks == 0:
+                in_toks = 0
             return LLMCallResult(
                 content=content,
                 provider=provider,
                 model=model,
                 latency_ms=latency_ms,
-                tokens=est_tokens,
+                tokens=in_toks + out_toks,
+                input_tokens=in_toks,
+                output_tokens=out_toks,
+                exact_usage=False,
                 error=err,
             )
 
@@ -289,6 +326,7 @@ async def _stream_openai_compatible(
     on_chunk: Optional[Callable[[str], Any]],
     timeout_sec: float,
     t0: float,
+    include_usage: bool = True,
 ) -> LLMCallResult:
     url = f"{base_url.rstrip('/')}/chat/completions"
     headers: Dict[str, str] = {"Content-Type": "application/json"}
@@ -308,6 +346,8 @@ async def _stream_openai_compatible(
         "messages": messages,
         "stream": True,
     }
+    if include_usage:
+        body["stream_options"] = {"include_usage": True}
     # Reasoning models (o1/o3/o4/deepseek-reasoner/qwq) sometimes reject custom temperature
     if not any(tag in model.lower() for tag in ("o1", "o3", "o4", "reasoner", "qwq")):
         body["temperature"] = temperature
@@ -317,12 +357,34 @@ async def _stream_openai_compatible(
     chunks: List[str] = []
     reasoning_chunks: List[str] = []
     finish_reason = ""
-    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    cache_read = 0
+    cache_write = 0
+    reasoning_tokens = 0
+    cache_miss = 0
+    has_cache_miss = False
+    got_usage = False
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
         async with client.stream("POST", url, headers=headers, json=body) as resp:
             if resp.status_code >= 400:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                if include_usage and resp.status_code == 400 and "stream_options" in err_body.lower():
+                    return await _stream_openai_compatible(
+                        provider=provider,
+                        model=model,
+                        base_url=base_url,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        on_chunk=on_chunk,
+                        timeout_sec=timeout_sec,
+                        t0=t0,
+                        include_usage=False,
+                    )
                 return LLMCallResult(
                     content="",
                     provider=provider,
@@ -343,8 +405,38 @@ async def _stream_openai_compatible(
                     continue
 
                 usage = pkt.get("usage")
-                if isinstance(usage, dict) and usage.get("total_tokens"):
-                    total_tokens = int(usage["total_tokens"])
+                if isinstance(usage, dict):
+                    pt = _pos_int(usage.get("prompt_tokens")) or _pos_int(usage.get("input_tokens"))
+                    ct = _pos_int(usage.get("completion_tokens")) or _pos_int(usage.get("output_tokens"))
+                    if pt > 0 or ct > 0:
+                        got_usage = True
+                        prompt_tokens = pt
+                        completion_tokens = ct
+                        cr = _pos_int(usage.get("prompt_cache_hit_tokens")) or _pos_int(
+                            usage.get("cache_read_input_tokens")
+                        )
+                        if cr > 0:
+                            cache_read = cr
+                        ptd = usage.get("prompt_tokens_details")
+                        if isinstance(ptd, dict):
+                            if _pos_int(ptd.get("cached_tokens")) > 0:
+                                cache_read = _pos_int(ptd.get("cached_tokens"))
+                            if _pos_int(ptd.get("cache_creation_tokens")) > 0:
+                                cache_write = _pos_int(ptd.get("cache_creation_tokens"))
+                        itd = usage.get("input_tokens_details")
+                        if isinstance(itd, dict) and _pos_int(itd.get("cached_tokens")) > 0:
+                            cache_read = _pos_int(itd.get("cached_tokens"))
+                        if _pos_int(usage.get("cache_creation_input_tokens")) > 0:
+                            cache_write = _pos_int(usage.get("cache_creation_input_tokens"))
+                        if "prompt_cache_miss_tokens" in usage:
+                            cache_miss = _pos_int(usage.get("prompt_cache_miss_tokens"))
+                            has_cache_miss = True
+                        ctd = usage.get("completion_tokens_details")
+                        if isinstance(ctd, dict) and _pos_int(ctd.get("reasoning_tokens")) > 0:
+                            reasoning_tokens = _pos_int(ctd.get("reasoning_tokens"))
+                        otd = usage.get("output_tokens_details")
+                        if isinstance(otd, dict) and _pos_int(otd.get("reasoning_tokens")) > 0:
+                            reasoning_tokens = _pos_int(otd.get("reasoning_tokens"))
 
                 choices = pkt.get("choices") or []
                 if not choices:
@@ -365,6 +457,19 @@ async def _stream_openai_compatible(
 
     full_text = "".join(chunks).strip()
     reasoning_text = "".join(reasoning_chunks).strip()
+
+    if got_usage:
+        in_toks = cache_miss if has_cache_miss else max(0, prompt_tokens - cache_read - cache_write)
+        out_toks = completion_tokens
+        if reasoning_tokens == 0 and reasoning_text and out_toks > 0:
+            reasoning_tokens = min(out_toks, estimate_text_tokens(reasoning_text))
+        total_tokens = in_toks + out_toks + cache_read + cache_write
+    else:
+        in_toks = estimate_text_tokens(f"{system_prompt}\n{user_prompt}")
+        reasoning_tokens = estimate_text_tokens(reasoning_text)
+        out_toks = estimate_text_tokens(full_text) + reasoning_tokens
+        total_tokens = in_toks + out_toks
+
     if not full_text and reasoning_text:
         msg = "模型思考内容耗尽输出额度，未返回正文（请重试或更换模型）"
         if finish_reason:
@@ -375,17 +480,28 @@ async def _stream_openai_compatible(
             provider=provider,
             model=model,
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            tokens=total_tokens,
+            input_tokens=in_toks,
+            output_tokens=out_toks,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            reasoning_tokens=reasoning_tokens,
+            exact_usage=got_usage,
             error=msg,
         )
-    if not total_tokens:
-        total_tokens = max(1, (len(full_text) + len(reasoning_text) + len(user_prompt)) // 3)
     return LLMCallResult(
         content=full_text,
         reasoning=reasoning_text,
         provider=provider,
         model=model,
         latency_ms=int((time.perf_counter() - t0) * 1000),
-        tokens=total_tokens,
+        tokens=max(1, total_tokens),
+        input_tokens=in_toks,
+        output_tokens=out_toks,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        reasoning_tokens=reasoning_tokens,
+        exact_usage=got_usage,
     )
 
 
@@ -419,7 +535,11 @@ async def _stream_anthropic(
         body["system"] = system_prompt
 
     chunks: List[str] = []
-    total_tokens = 0
+    in_toks = 0
+    out_toks = 0
+    cache_read = 0
+    cache_write = 0
+    got_usage = False
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
         async with client.stream("POST", url, headers=headers, json=body) as resp:
@@ -451,19 +571,46 @@ async def _stream_anthropic(
                             res = on_chunk(piece)
                             if asyncio.iscoroutine(res):
                                 await res
-                elif p_type in ("message_start", "message_delta"):
-                    usage = pkt.get("usage") or (pkt.get("message") or {}).get("usage") or {}
-                    total_tokens += int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
+                elif p_type == "message_start":
+                    usage = (pkt.get("message") or {}).get("usage")
+                    if isinstance(usage, dict):
+                        got_usage = True
+                        in_toks = _pos_int(usage.get("input_tokens"))
+                        cache_read = _pos_int(usage.get("cache_read_input_tokens"))
+                        cache_write = _pos_int(usage.get("cache_creation_input_tokens"))
+                        out_toks = max(out_toks, _pos_int(usage.get("output_tokens")))
+                elif p_type == "message_delta":
+                    usage = pkt.get("usage")
+                    if isinstance(usage, dict):
+                        got_usage = True
+                        out_toks = max(out_toks, _pos_int(usage.get("output_tokens")))
+                        if in_toks == 0:
+                            in_toks = _pos_int(usage.get("input_tokens"))
+                        if cache_read == 0:
+                            cache_read = _pos_int(usage.get("cache_read_input_tokens"))
+                        if cache_write == 0:
+                            cache_write = _pos_int(usage.get("cache_creation_input_tokens"))
 
     full_text = "".join(chunks).strip()
-    if not total_tokens:
-        total_tokens = max(1, (len(full_text) + len(user_prompt)) // 3)
+    total_tokens = in_toks + out_toks + cache_read + cache_write
+    if not got_usage or total_tokens == 0:
+        in_toks = estimate_text_tokens(f"{system_prompt}\n{user_prompt}")
+        out_toks = estimate_text_tokens(full_text)
+        cache_read = 0
+        cache_write = 0
+        total_tokens = in_toks + out_toks
+        got_usage = False
     return LLMCallResult(
         content=full_text,
         provider=provider,
         model=model,
         latency_ms=int((time.perf_counter() - t0) * 1000),
-        tokens=total_tokens,
+        tokens=max(1, total_tokens),
+        input_tokens=in_toks,
+        output_tokens=out_toks,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        exact_usage=got_usage,
     )
 
 
