@@ -9,6 +9,7 @@
  */
 
 import { fetchTokenCostReport } from "./api.js";
+import { iconSvg } from "./icons.js";
 import { escapeHtml } from "./render.js";
 
 const PREFS_KEY = "agora_token_cost_prefs";
@@ -19,9 +20,22 @@ const CHART_HEIGHT = 168;
 const CHART_PAD_TOP = 10;
 const CHART_PAD_BOTTOM = 22;
 const GUTTER = 46;
-const COST_COLOR = "#d2691e";
-const BAR_FRESH = "rgba(28, 100, 85, 0.88)";
-const BAR_CACHE = "rgba(28, 100, 85, 0.30)";
+
+function getChartPalette() {
+  const theme = document.documentElement.getAttribute("data-theme") || "dark";
+  if (theme === "light") {
+    return {
+      fresh: "rgba(155, 36, 36, 0.82)",
+      cache: "rgba(181, 133, 42, 0.34)",
+      cost: "#9A4E12",
+    };
+  }
+  return {
+    fresh: "rgba(223, 184, 107, 0.88)",
+    cache: "rgba(223, 184, 107, 0.28)",
+    cost: "#E27D48",
+  };
+}
 
 const RANGE_PRESETS = [
   { days: 1, label: "当天" },
@@ -531,7 +545,7 @@ export function createTokenCostController(containerEl) {
     }
 
     return `
-      <div class="tc-card">
+      <div class="tc-card corner-gold">
         <div class="tc-card-title">区间汇总</div>
         <div class="tc-metrics-grid">
           <div class="tc-metric">
@@ -565,6 +579,7 @@ export function createTokenCostController(containerEl) {
   }
 
   function renderHourlyChartHtml(usage, currency) {
+    const palette = getChartPalette();
     const hours = Array.isArray(usage.hours) ? usage.hours : [];
     const rate = usage.meta?.usdToCny || 7.1;
     const conv = currency === "CNY" ? rate : 1;
@@ -625,9 +640,9 @@ export function createTokenCostController(containerEl) {
         const freshTok = Math.max(0, p.total - (p.cacheRead || 0));
         const yFresh = yTok(freshTok);
         const yAll = yTok(p.total);
-        svgParts.push(`<rect class="tc-bar-seg" data-bar-idx="${i}" x="${x.toFixed(1)}" y="${yFresh.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, bottom - yFresh).toFixed(1)}" fill="${BAR_FRESH}" />`);
+        svgParts.push(`<rect class="tc-bar-seg" data-bar-idx="${i}" x="${x.toFixed(1)}" y="${yFresh.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, bottom - yFresh).toFixed(1)}" fill="${palette.fresh}" />`);
         if (yFresh - yAll > 0.2) {
-          svgParts.push(`<rect class="tc-bar-seg" data-bar-idx="${i}" x="${x.toFixed(1)}" y="${yAll.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, yFresh - yAll).toFixed(1)}" fill="${BAR_CACHE}" />`);
+          svgParts.push(`<rect class="tc-bar-seg" data-bar-idx="${i}" x="${x.toFixed(1)}" y="${yAll.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, yFresh - yAll).toFixed(1)}" fill="${palette.cache}" />`);
         }
       }
       svgParts.push(`<rect class="tc-hover-col" data-hour-idx="${i}" x="${(i * step).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${bottom}" fill="transparent" />`);
@@ -635,8 +650,8 @@ export function createTokenCostController(containerEl) {
 
     if (n > 0 && costPeak > 0) {
       const coords = points.map((p, i) => `${(i * step + step / 2).toFixed(1)},${yCost(p.cost * conv).toFixed(1)}`);
-      svgParts.push(`<polyline points="${coords.join(" ")}" fill="none" stroke="${COST_COLOR}" stroke-width="1.6" stroke-linejoin="round" pointer-events="none" />`);
-      svgParts.push(`<circle id="tc-hover-dot" cx="0" cy="0" r="3" fill="${COST_COLOR}" pointer-events="none" style="display:none" />`);
+      svgParts.push(`<polyline points="${coords.join(" ")}" fill="none" stroke="${palette.cost}" stroke-width="1.6" stroke-linejoin="round" pointer-events="none" />`);
+      svgParts.push(`<circle id="tc-hover-dot" cx="0" cy="0" r="3" fill="${palette.cost}" pointer-events="none" style="display:none" />`);
     }
 
     if (mode === "profile") {
@@ -727,9 +742,9 @@ export function createTokenCostController(containerEl) {
           ${gutterSvg("right")}
         </div>
         <div class="tc-legend-row">
-          <span><i class="tc-legend-box" style="background:${BAR_FRESH}"></i>输入 + 输出 + 缓存写</span>
-          <span><i class="tc-legend-box" style="background:${BAR_CACHE}"></i>缓存读</span>
-          <span><i class="tc-legend-line" style="background:${COST_COLOR}"></i>估算费用（右轴）</span>
+          <span><i class="tc-legend-box" style="background:${palette.fresh}"></i>输入 + 输出 + 缓存写</span>
+          <span><i class="tc-legend-box" style="background:${palette.cache}"></i>缓存读</span>
+          <span><i class="tc-legend-line" style="background:${palette.cost}"></i>估算费用（右轴）</span>
         </div>
         <div class="tc-focus-bar" id="tc-focus-bar">${focusHtml}</div>
         ${series.clipped ? `<div class="tc-note">时间线最多显示最近 ${TIMELINE_MAX_DAYS} 天；更长的区间可切到「24 小时分布」看整体规律。</div>` : ""}
@@ -915,11 +930,11 @@ export function createTokenCostController(containerEl) {
       <div class="tc-panel ${dense ? "tc-panel-dense" : ""}">
         <div class="settings-page-header" style="margin-bottom:0">
           <div>
-            <h1 id="usage-heading">用量与费用</h1>
+            <h1 id="usage-heading">度支司 · 用量与费用</h1>
             <p class="settings-page-sub">${escapeHtml(statusLine)}</p>
           </div>
           <div class="settings-header-actions">
-            <button id="tc-btn-refresh" type="button" class="btn-secondary" ${busy ? "disabled" : ""}>${busy ? "统计中…" : "重新统计"}</button>
+            <button id="tc-btn-refresh" type="button" class="btn-secondary" ${busy ? "disabled" : ""}>${iconSvg("refresh", 14)}<span>${busy ? "统计中…" : "重新统计"}</span></button>
           </div>
         </div>
 
@@ -1081,6 +1096,9 @@ export function createTokenCostController(containerEl) {
     },
     refreshIfVisible(isVisible) {
       if (isVisible) load(false);
+    },
+    rerender() {
+      if (ctrl.data) render();
     },
     getCurrency() {
       return ctrl.currency;

@@ -1,8 +1,10 @@
 /**
- * Main interactive controller for 枢机 · Agora Council v2.3.0
- * Features: Live provider model list discovery, per-provider model activation, valid-only AI picker,
- * automatic role assignment, and dedicated Settings page with native file picker.
+ * Main interactive controller for 枢机 · Agora Council v2.6.0
+ * Features: UI-A2 Top Imperial Plaque layout, slide-over archive drawer, bespoke SVG icons,
+ * live provider model discovery, background deliberation persistence, and token cost metering.
  */
+
+import { iconSvg } from "./icons.js";
 
 import {
   fetchCatalog,
@@ -348,19 +350,43 @@ function normalizeSeatIds() {
 }
 
 /* ==========================================================================
-   Theme & View Navigation
+   Theme, Archive Drawer & View Navigation (UI-A2 Top Imperial Plaque)
    ========================================================================== */
 
+const THEME_STORAGE_KEY = "agora_theme_v26";
+
 function initTheme() {
-  const saved = localStorage.getItem("agora_theme") || "light";
+  const saved = localStorage.getItem(THEME_STORAGE_KEY) || "dark";
   applyTheme(saved);
 }
 
 function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("agora_theme", theme);
+  const normalized = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", normalized);
+  localStorage.setItem(THEME_STORAGE_KEY, normalized);
   const lbl = el("theme-toggle-label");
-  if (lbl) lbl.textContent = theme === "dark" ? "亮色" : "暗色";
+  if (lbl) lbl.textContent = normalized === "dark" ? "昼色" : "玄漆";
+  tokenCostCtrl?.rerender?.();
+}
+
+function setArchiveDrawerOpen(open) {
+  const rail = el("archive-rail");
+  const backdrop = el("archive-backdrop");
+  const toggleBtn = el("btn-toggle-archive");
+  if (rail) rail.classList.toggle("open", Boolean(open));
+  if (backdrop) backdrop.hidden = !open;
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    toggleBtn.classList.toggle("active", Boolean(open));
+  }
+}
+
+function syncSubbarVisibility() {
+  const subbar = el("workspace-subbar");
+  if (!subbar) return;
+  const backHidden = el("btn-back-compose")?.hidden ?? true;
+  const expHidden = el("topbar-export-actions")?.hidden ?? true;
+  subbar.hidden = backHidden && expHidden;
 }
 
 function isViewingLive() {
@@ -372,12 +398,12 @@ function stopCurrentLiveDeliberation() {
     const stopBtn = el("btn-stop-deliberation");
     if (stopBtn) {
       stopBtn.disabled = true;
-      stopBtn.textContent = "正在停止…";
+      stopBtn.innerHTML = `${iconSvg("octagonStop", 14)}<span>正在停止…</span>`;
     }
     const bannerStop = el("btn-banner-stop-live");
     if (bannerStop) {
       bannerStop.disabled = true;
-      bannerStop.textContent = "正在停止…";
+      bannerStop.innerHTML = `${iconSvg("octagonStop", 14)}<span>正在停止…</span>`;
     }
     state.abortController.abort();
   }
@@ -400,7 +426,8 @@ function switchView(viewName) {
   const usageView = el("usage-view");
   if (usageView) usageView.hidden = viewName !== "usage";
   el("btn-back-compose").hidden = !isAux;
-  el("btn-open-settings").classList.toggle("active", viewName === "settings");
+  el("btn-nav-chamber")?.classList.toggle("active", viewName === "compose" || viewName === "deliberation");
+  el("btn-open-settings")?.classList.toggle("active", viewName === "settings");
   el("btn-open-usage")?.classList.toggle("active", viewName === "usage");
   if (viewName !== "deliberation") {
     el("topbar-export-actions").hidden = true;
@@ -409,7 +436,8 @@ function switchView(viewName) {
   } else if (!state.viewingLive && state.currentSessionId) {
     el("topbar-export-actions").hidden = false;
   }
-  el("archive-rail").classList.remove("open");
+  setArchiveDrawerOpen(false);
+  syncSubbarVisibility();
 
   if (viewName === "settings") {
     if (window.location.hash !== "#/settings") {
@@ -471,16 +499,51 @@ async function openSettingsPage() {
 }
 
 function bindStaticEvents() {
-  el("btn-theme-toggle").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") || "light";
+  el("btn-theme-toggle")?.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
     applyTheme(cur === "dark" ? "light" : "dark");
   });
 
-  el("btn-mobile-rail").addEventListener("click", () => {
-    el("archive-rail").classList.toggle("open");
+  el("btn-mobile-rail")?.addEventListener("click", () => {
+    setArchiveDrawerOpen(!el("archive-rail")?.classList.contains("open"));
   });
 
-  el("btn-new-session").addEventListener("click", () => {
+  el("btn-toggle-archive")?.addEventListener("click", () => {
+    const isOpen = el("archive-rail")?.classList.contains("open");
+    setArchiveDrawerOpen(!isOpen);
+  });
+
+  el("btn-close-archive")?.addEventListener("click", () => setArchiveDrawerOpen(false));
+  el("archive-backdrop")?.addEventListener("click", () => setArchiveDrawerOpen(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && el("archive-rail")?.classList.contains("open")) {
+      setArchiveDrawerOpen(false);
+    }
+  });
+
+  const navigateToMainChamber = () => {
+    if (state.liveRun && state.liveRun.active) {
+      returnToLiveRun();
+      return;
+    }
+    if (state.currentView === "settings" || state.currentView === "usage") {
+      const prev = state.lastNonSettingsView || { view: "compose", viewingLive: false, sessionId: null };
+      if (prev.view === "deliberation" && prev.sessionId) {
+        state.viewingLive = false;
+        switchView("deliberation");
+        renderSessionList();
+        return;
+      }
+    }
+    state.viewingLive = false;
+    switchView("compose");
+    renderSessionList();
+  };
+
+  el("btn-nav-chamber")?.addEventListener("click", navigateToMainChamber);
+  el("btn-brand-home")?.addEventListener("click", navigateToMainChamber);
+
+  el("btn-new-session")?.addEventListener("click", () => {
     // Never silently abort an active deliberation when switching to Compose!
     state.viewingLive = false;
     state.currentSessionId = null;
@@ -527,9 +590,9 @@ function bindStaticEvents() {
   el("btn-toggle-context").addEventListener("click", () => {
     const drawer = el("context-drawer");
     drawer.hidden = !drawer.hidden;
-    el("btn-toggle-context").textContent = drawer.hidden
-      ? "＋ 补充背景、预算或约束条件（可选）"
-      : "－ 收起背景与约束条件";
+    el("btn-toggle-context").innerHTML = drawer.hidden
+      ? `${iconSvg("plus", 13)}<span>补充你的背景、预算或现实限制（强烈推荐，越具体回答越实在）</span>`
+      : `${iconSvg("minus", 13)}<span>收起背景与约束条件</span>`;
     if (!drawer.hidden) el("input-context").focus();
   });
 
@@ -1005,7 +1068,7 @@ function renderManualRoleRows() {
   el("manual-roles-panel").innerHTML = state.activeSeats
     .map((s, idx) => {
       const stanceOpts = [
-        `<option value="auto" ${!s.stance_id || s.stance_id === "auto" ? "selected" : ""}>✨ 自动分配职责</option>`,
+        `<option value="auto" ${!s.stance_id || s.stance_id === "auto" ? "selected" : ""}>自动分配职责</option>`,
         ...stances.map(
           (st) => `<option value="${escapeHtml(st.id)}" ${st.id === s.stance_id ? "selected" : ""}>${escapeHtml(st.name)}</option>`
         ),
@@ -1070,7 +1133,7 @@ function renderSampleScenarios() {
       el("input-context").value = sc.context;
       if (sc.context) {
         el("context-drawer").hidden = false;
-        el("btn-toggle-context").textContent = "－ 收起背景与约束条件";
+        el("btn-toggle-context").innerHTML = `${iconSvg("minus", 13)}<span>收起背景与约束条件</span>`;
       }
       state.selectedMode = sc.mode;
       state.selectedRounds = sc.rounds;
@@ -1100,6 +1163,16 @@ function renderSessionList() {
   const filteredHistory = state.sessionsList.filter(
     (s) => !liveRun || s.session_id !== liveRun.sessionId
   );
+
+  // Sync Top Imperial Plaque archive badge & live indicator
+  const archBadge = el("archive-count-badge");
+  if (archBadge) {
+    const totalCount = filteredHistory.length + (liveRun ? 1 : 0);
+    archBadge.textContent = String(totalCount);
+    archBadge.classList.toggle("live", Boolean(liveRun));
+  }
+  const archLiveDot = el("archive-live-dot");
+  if (archLiveDot) archLiveDot.hidden = !liveRun;
 
   let html = "";
   if (liveRun) {
@@ -1161,7 +1234,7 @@ function renderSessionList() {
             <span>${escapeHtml(statusSuffix)}</span>
             ${costHint}
           </div>
-          <button type="button" class="session-delete-btn" data-del="${escapeHtml(s.session_id)}" title="删除此档案">✕</button>
+          <button type="button" class="session-delete-btn" data-del="${escapeHtml(s.session_id)}" title="删除此档案">${iconSvg("close", 13)}</button>
         </div>
       `;
     })
@@ -1173,6 +1246,7 @@ function renderSessionList() {
     item.addEventListener("click", async (e) => {
       if (e.target.closest("[data-del]")) return;
       const sid = item.dataset.sid;
+      setArchiveDrawerOpen(false);
       if (sid === "__live_run__" || (state.liveRun && state.liveRun.active && sid === state.liveRun.sessionId)) {
         returnToLiveRun();
         return;
@@ -1227,6 +1301,8 @@ function resetDeliberationDOM(question, context, mode) {
     noteNode.textContent = "";
   }
   el("dossier-container").hidden = true;
+  const sealNode = el("dossier-imperial-seal");
+  if (sealNode) sealNode.hidden = true;
   el("dossier-kpis").hidden = true;
   const costBtn = el("kpi-cost-btn");
   if (costBtn) costBtn.hidden = true;
@@ -1234,6 +1310,7 @@ function resetDeliberationDOM(question, context, mode) {
   el("telemetry-section").hidden = true;
   el("followup-form").hidden = true;
   el("topbar-export-actions").hidden = true;
+  syncSubbarVisibility();
 
   el("panel-propose").innerHTML = "";
   el("panel-critique").innerHTML = "";
@@ -1491,7 +1568,7 @@ function syncLiveNavigationUI() {
         bTxt.textContent = `后台讨论进行中：「${shortQ}」 · ${prog.shortStatus} (${prog.pct}%)`;
       }
       const bStop = el("btn-banner-stop-live");
-      if (bStop && !bStop.disabled) bStop.textContent = "■ 停止讨论";
+      if (bStop && !bStop.disabled) bStop.innerHTML = `${iconSvg("octagonStop", 14)}<span>停止讨论</span>`;
     }
   }
 
@@ -1501,7 +1578,7 @@ function syncLiveNavigationUI() {
     stopBtn.hidden = !active;
     if (!active) {
       stopBtn.disabled = false;
-      stopBtn.textContent = "■ 停止讨论";
+      stopBtn.innerHTML = `${iconSvg("octagonStop", 14)}<span>停止讨论</span>`;
     }
   }
 
@@ -1513,13 +1590,12 @@ function syncLiveNavigationUI() {
   const backBtn = el("btn-back-compose");
   if (backBtn && (state.currentView === "settings" || state.currentView === "usage")) {
     const prev = state.lastNonSettingsView || {};
-    if (active && prev.viewingLive) {
-      backBtn.textContent = "← 返回正在进行的讨论";
-    } else if (prev.view === "deliberation" && prev.sessionId) {
-      backBtn.textContent = "← 返回讨论详情";
-    } else {
-      backBtn.textContent = "← 返回议事台";
-    }
+    const labelText = active && prev.viewingLive
+      ? "返回正在进行的讨论"
+      : prev.view === "deliberation" && prev.sessionId
+        ? "返回讨论详情"
+        : "返回议事台";
+    backBtn.innerHTML = `${iconSvg("arrowLeft", 14)}<span>${labelText}</span>`;
   }
 
   // Lightweight in-place update of sidebar live card meta & mini bar
@@ -1675,7 +1751,7 @@ function hydrateLiveRunDOM(run) {
   if (!run) return;
   resetDeliberationDOM(run.question, run.context, run.mode);
   const engineBadge = run.liveMode ? "真实模型讨论" : "离线演示沙盒";
-  const roleBadge = run.rolesAutoAssigned ? `<span class="alias-pill">✨ 自动分配视角</span>` : "";
+  const roleBadge = run.rolesAutoAssigned ? `<span class="alias-pill">${iconSvg("tally", 12)} 自动分配视角</span>` : "";
   el("active-session-meta").innerHTML = `
     <span class="alias-pill">${escapeHtml(MODE_NAMES[run.mode] || run.mode)}</span>
     <span class="alias-pill">${escapeHtml(engineBadge)}</span>
@@ -1799,6 +1875,8 @@ function hydrateLiveRunDOM(run) {
     el("dossier-markdown").innerHTML = `<div class="delib-error-box">执行中断：${escapeHtml(run.errorText)}</div>`;
   } else if (run.synthesis.started || run.synthesis.ready) {
     el("dossier-container").hidden = false;
+    const sealNode = el("dossier-imperial-seal");
+    if (sealNode) sealNode.hidden = !(run.synthesis.ready && !run.synthesis.failed);
     el("dossier-arbiter-title").textContent = run.synthesis.ready
       ? (run.synthesis.arbiter_name || "综合决策建议")
       : "正在综合各位 AI 的观点、分歧与风险…";
@@ -2221,6 +2299,8 @@ function handleStreamEvent(evt) {
       };
       if (live) {
         el("dossier-container").hidden = false;
+        const sealNode = el("dossier-imperial-seal");
+        if (sealNode) sealNode.hidden = Boolean(run.synthesis.failed);
         el("dossier-arbiter-title").textContent = run.synthesis.arbiter_name;
         el("dossier-markdown").classList.remove("streaming-cursor");
         el("dossier-markdown").innerHTML = renderMarkdown(run.synthesis.content);
@@ -2345,7 +2425,7 @@ function renderSessionCostBadge(metrics, liveMode) {
       pill.addEventListener("click", () => openUsagePage(false));
       metaNode.appendChild(pill);
     }
-    pill.textContent = `💰 ${tokStr} tok · ${moneyStr}`;
+    pill.innerHTML = `${iconSvg("coin", 13)}<span>${escapeHtml(tokStr)} tok · ${escapeHtml(moneyStr)}</span>`;
     pill.title = costBtn?.title || "点击查看用量与费用明细";
   }
 }
@@ -2353,6 +2433,7 @@ function renderSessionCostBadge(metrics, liveMode) {
 function enablePostSessionActions(sessionId, consensusIdx, kendallsW, metrics = null) {
   el("followup-form").hidden = false;
   el("topbar-export-actions").hidden = false;
+  syncSubbarVisibility();
   el("link-export-md").href = `/api/sessions/${encodeURIComponent(sessionId)}/export.md`;
   el("link-export-json").href = `/api/sessions/${encodeURIComponent(sessionId)}/export.json`;
   if (typeof consensusIdx === "number") {
@@ -2568,6 +2649,8 @@ async function loadHistoricalSession(sessionId) {
 
   if (sess.synthesis?.content) {
     el("dossier-container").hidden = false;
+    const sealNode = el("dossier-imperial-seal");
+    if (sealNode) sealNode.hidden = false;
     el("dossier-arbiter-title").textContent = sess.synthesis.arbiter_name || "综合决策建议";
     el("dossier-markdown").innerHTML = renderMarkdown(sess.synthesis.content);
   }

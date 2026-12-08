@@ -74,6 +74,15 @@
   - 同时提供终端单文件二进制：[`agoracouncil-macos-arm64`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-arm64) 与 [`agoracouncil-macos-intel`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-intel)。
 - **一键重构建全平台发行包**：执行 `./build_mac.sh` 或 `./build_exe.sh`。
 
+### 紫宸玄漆视觉体系与「浑天三辰仪」图腾（v2.6.0）
+
+- **UI-A2「紫宸玄漆 · 泥金诏策」顶部匾额中轴架构**：
+  - 彻底取消拥挤的常驻左侧边栏，升级为**顶部紫宸玄漆匾额导航栏**（`议政主殿` / `历史卷宗` / `度支费用` / `枢机设置` / `启奏新议`）+ 宽幅对称议政画布；历史档案与实时进行中任务卡收纳至一键滑出的**金匮历史卷宗抽屉**，视野更舒展。
+  - **错金回纹角花 + 倾斜朱砂「枢机钦定」方印**：奏疏输入台、综合决策白皮书与度支汇总卡片配备精致泥金角框，综合结论完成时自动盖印「枢机钦定」朱砂篆框印记；支持**玄漆（暗色默认）**与**宋宣金石（昼色）**一键切换，双轴费用图表随昼夜主题自动同步配色。
+- **「浑天三辰仪」纯图形 Logo（Logo A4）与 20+ 定制金石矢量图标**：
+  - 桌面端 `.exe` / `.app` 图标与网页 Favicon 全面升级为纯 Python 解析 SDF 抗锯齿渲染的**汉唐铜铸浑天仪图腾**（玄漆方印 + 泥金子午环 + 斜交黄道游仪 + 朱砂天枢宝珠 + 云座，彻底零文字）。
+  - 全站彻底移除粗糙 Emoji（`⚙ 💰 ✨ ■ ✕`），替换为统一的 1.65px 金石线性 SVG 图标库（`static/js/icons.js`）。
+
 ### Token 计费与用量统计（v2.5.0，参考 `dshx-token-cost`）
 
 - **独立「💰 用量与费用」面板 + 会话级实时消耗展示**：
