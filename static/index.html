@@ -50,7 +50,7 @@
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
         </button>
-        <span id="app-version-tag" class="rail-version">v2.4.0</span>
+        <span id="app-version-tag" class="rail-version">v2.4.1</span>
       </div>
     </aside>
 
@@ -67,6 +67,11 @@
           <button id="btn-engine-pill" type="button" class="engine-status-pill" title="点击打开模型与连接设置页面">
             <span id="engine-status-dot" class="status-dot"></span>
             <span id="engine-status-text">正在检测本机应用与模型…</span>
+          </button>
+          <button id="btn-live-run-pill" type="button" class="live-run-pill" hidden title="点击立即返回正在进行的讨论">
+            <span class="live-pulse-dot"></span>
+            <span id="live-run-pill-text">讨论进行中…</span>
+            <span class="live-pill-go">返回查看 →</span>
           </button>
         </div>
 
@@ -87,6 +92,17 @@
           <div class="compose-header-compact">
             <h1 id="main-heading">提出你需要权衡的问题</h1>
             <p class="compose-sub">选择参会 AI，系统自动分配不同视角并完成匿名互评与综合建议。</p>
+          </div>
+
+          <div id="compose-live-banner" class="compose-live-banner" hidden>
+            <div class="compose-live-banner-left">
+              <span class="live-pulse-dot"></span>
+              <span id="compose-live-banner-text">当前有一场讨论正在后台进行中…</span>
+            </div>
+            <div class="compose-live-banner-actions">
+              <button id="btn-banner-return-live" type="button" class="btn-secondary">返回查看进度 →</button>
+              <button id="btn-banner-stop-live" type="button" class="btn-stop-delib">■ 停止讨论</button>
+            </div>
           </div>
 
           <form id="deliberation-form" class="composer-sheet">
@@ -200,8 +216,23 @@
           <!-- Interactive Manual Desktop/Web Subscription Relay Queue -->
           <div id="manual-relay-zone" hidden></div>
 
-          <!-- 5-Phase Live Progress Stepper -->
-          <div id="phase-stepper" class="phase-stepper"></div>
+          <!-- Live Progress Bar & 5-Phase Stepper -->
+          <div id="delib-progress-panel" class="delib-progress-panel">
+            <div class="delib-progress-head">
+              <div class="delib-progress-label-wrap">
+                <span id="delib-live-dot" class="live-pulse-dot"></span>
+                <span id="delib-progress-label" class="delib-progress-label">准备中…</span>
+              </div>
+              <div class="delib-progress-right">
+                <span id="delib-progress-pct" class="delib-progress-pct">0%</span>
+                <span id="live-elapsed-timer" class="stepper-timer">0.0s</span>
+              </div>
+            </div>
+            <div class="delib-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="delib-progress-bar">
+              <div id="delib-progress-fill" class="delib-progress-fill" style="width: 0%"></div>
+            </div>
+            <div id="phase-stepper" class="phase-stepper"></div>
+          </div>
           <div id="phase-status-note" class="phase-status-note" hidden></div>
 
           <!-- Executive Optimal Decision Dossier -->

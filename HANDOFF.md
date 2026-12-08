@@ -1,6 +1,6 @@
 # 枢机 · Agora Council — 项目交接文档 (HANDOFF)
 
-> 版本：v2.4.0 ｜ 协议：MIT ｜ 更新日期：2026-12-08
+> 版本：v2.4.1 ｜ 协议：MIT ｜ 更新日期：2026-12-08
 
 本文档面向接手维护/二次开发的工程师，帮助你 30 分钟内理解架构、跑通构建、找到关键代码。终端用户使用说明请看 [README.md](README.md)。
 
@@ -77,7 +77,7 @@ bash build_mac.sh   # → dist/AgoraCouncil-macOS.zip（通用 .app）, dist/ago
 发布新版本（推荐走 CI）：
 ```bash
 # 同步修改版本号：pyproject.toml、agora/__init__.py、internal/server/types.go、build_mac.sh
-git tag -a v2.4.0 -m "v2.4.0" && git push origin v2.4.0
+git tag -a v2.4.1 -m "v2.4.1" && git push origin v2.4.1
 ```
 GitHub Actions 会自动测试、编译并把安装包挂到对应 Release。
 

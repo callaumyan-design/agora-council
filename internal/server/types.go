@@ -1,6 +1,6 @@
 package server
 
-const Version = "2.4.0"
+const Version = "2.4.1"
 
 var Aliases = []string{"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"}
 

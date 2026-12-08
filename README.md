@@ -74,7 +74,11 @@
   - 同时提供终端单文件二进制：[`agoracouncil-macos-arm64`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-arm64) 与 [`agoracouncil-macos-intel`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-intel)。
 - **一键重构建全平台发行包**：执行 `./build_mac.sh` 或 `./build_exe.sh`。
 
-### 简洁工作台体验与真实讨论质量优化（v2.4.0）
+### 简洁工作台体验与真实讨论质量优化（v2.4.1）
+
+- **实时进度条与自由切换页面不丢进度**：
+  - 讨论页顶部配备可视化动态进度条、精确百分比、各阶段已完成 AI 计数（如 `阶段 1/3 · 独立发表观点（已完成 1/2 位 AI）`）与实时耗时。
+  - 发起讨论后**立即在左侧栏置顶显示带脉冲指示灯和迷你进度条的实时任务卡**；思考期间随时切去设置页、历史记录或新讨论页都不会中断后台运行，顶栏持续展示「● 讨论进行中 · 返回查看 →」胶囊，随时一键回到正在进行的讨论。
 
 - **说人话、讲具体的真实多 AI 讨论体验**：
   - 全面重写分工、独立观点、匿名挑刺、回应修正与综合总结提示词：强制紧扣用户具体背景与数字说大白话，杜绝无关的抽象商学院/互联网黑话；默认交锋轮数精简为 **1 轮**，兼顾深度与效率。

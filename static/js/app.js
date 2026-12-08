@@ -43,6 +43,9 @@ const state = {
   abortController: null,
   timerHandle: null,
   startTimeMs: 0,
+  liveRun: null,
+  viewingLive: false,
+  lastNonSettingsView: { view: "compose", viewingLive: false, sessionId: null },
   liveProposalStreams: {},
   liveRebuttalStreams: {},
   liveSynthesisRaw: "",
@@ -350,7 +353,34 @@ function applyTheme(theme) {
   if (lbl) lbl.textContent = theme === "dark" ? "亮色" : "暗色";
 }
 
+function isViewingLive() {
+  return Boolean(state.liveRun && state.currentView === "deliberation" && state.viewingLive);
+}
+
+function stopCurrentLiveDeliberation() {
+  if (state.isRunning && state.abortController) {
+    const stopBtn = el("btn-stop-deliberation");
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      stopBtn.textContent = "正在停止…";
+    }
+    const bannerStop = el("btn-banner-stop-live");
+    if (bannerStop) {
+      bannerStop.disabled = true;
+      bannerStop.textContent = "正在停止…";
+    }
+    state.abortController.abort();
+  }
+}
+
 function switchView(viewName) {
+  if (viewName === "settings" && state.currentView !== "settings") {
+    state.lastNonSettingsView = {
+      view: state.currentView,
+      viewingLive: state.viewingLive,
+      sessionId: state.currentSessionId,
+    };
+  }
   state.currentView = viewName;
   el("compose-view").hidden = viewName !== "compose";
   el("deliberation-view").hidden = viewName !== "deliberation";
@@ -359,6 +389,10 @@ function switchView(viewName) {
   el("btn-open-settings").classList.toggle("active", viewName === "settings");
   if (viewName !== "deliberation") {
     el("topbar-export-actions").hidden = true;
+  } else if (state.viewingLive && state.liveRun?.done && state.liveRun?.sessionId) {
+    el("topbar-export-actions").hidden = false;
+  } else if (!state.viewingLive && state.currentSessionId) {
+    el("topbar-export-actions").hidden = false;
   }
   el("archive-rail").classList.remove("open");
 
@@ -376,6 +410,7 @@ function switchView(viewName) {
       renderAIPicker();
     }
   }
+  syncLiveNavigationUI();
 }
 
 async function openSettingsPage() {
@@ -419,9 +454,8 @@ function bindStaticEvents() {
   });
 
   el("btn-new-session").addEventListener("click", () => {
-    if (state.isRunning && state.abortController) {
-      state.abortController.abort();
-    }
+    // Never silently abort an active deliberation when switching to Compose!
+    state.viewingLive = false;
     state.currentSessionId = null;
     switchView("compose");
     renderSessionList();
@@ -430,7 +464,35 @@ function bindStaticEvents() {
   el("btn-open-settings").addEventListener("click", () => openSettingsPage());
   el("btn-engine-pill").addEventListener("click", () => openSettingsPage());
   el("btn-goto-settings-inline").addEventListener("click", () => openSettingsPage());
-  el("btn-back-compose").addEventListener("click", () => switchView("compose"));
+  el("btn-back-compose").addEventListener("click", () => {
+    const prev = state.lastNonSettingsView || { view: "compose", viewingLive: false, sessionId: null };
+    if (prev.viewingLive && state.liveRun) {
+      returnToLiveRun();
+      return;
+    }
+    if (prev.view === "deliberation" && prev.sessionId) {
+      state.viewingLive = false;
+      switchView("deliberation");
+      renderSessionList();
+      return;
+    }
+    state.viewingLive = false;
+    switchView("compose");
+    renderSessionList();
+  });
+
+  const livePillBtn = el("btn-live-run-pill");
+  if (livePillBtn) {
+    livePillBtn.addEventListener("click", () => returnToLiveRun());
+  }
+  const bannerReturnBtn = el("btn-banner-return-live");
+  if (bannerReturnBtn) {
+    bannerReturnBtn.addEventListener("click", () => returnToLiveRun());
+  }
+  const bannerStopBtn = el("btn-banner-stop-live");
+  if (bannerStopBtn) {
+    bannerStopBtn.addEventListener("click", () => stopCurrentLiveDeliberation());
+  }
 
   // Collapsible context drawer
   el("btn-toggle-context").addEventListener("click", () => {
@@ -507,24 +569,26 @@ function bindStaticEvents() {
 
   const stopBtn = el("btn-stop-deliberation");
   if (stopBtn) {
-    stopBtn.addEventListener("click", () => {
-      if (state.isRunning && state.abortController) {
-        stopBtn.disabled = true;
-        stopBtn.textContent = "正在停止…";
-        state.abortController.abort();
-      }
-    });
+    stopBtn.addEventListener("click", () => stopCurrentLiveDeliberation());
   }
 
   // Deliberation phase inspector tabs
   document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => switchInspectorTab(btn.dataset.tab));
+    btn.addEventListener("click", () => {
+      if (isViewingLive() && state.liveRun) {
+        state.liveRun.activeTab = btn.dataset.tab;
+      }
+      switchInspectorTab(btn.dataset.tab);
+    });
   });
 
   // Start deliberation submit
   el("deliberation-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (state.isRunning) return;
+    if (state.isRunning) {
+      syncLiveNavigationUI();
+      return;
+    }
     const question = el("input-question").value.trim();
     const context = el("input-context").value.trim();
     if (question.length < 2) return;
@@ -1003,22 +1067,61 @@ async function refreshSessionsList() {
 
 function renderSessionList() {
   const nav = el("session-list");
-  if (!state.sessionsList.length) {
+  const liveRun = state.liveRun && state.liveRun.active ? state.liveRun : null;
+  const filteredHistory = state.sessionsList.filter(
+    (s) => !liveRun || s.session_id !== liveRun.sessionId
+  );
+
+  let html = "";
+  if (liveRun) {
+    const prog = computeLiveProgress(liveRun);
+    const liveActiveCls = isViewingLive() ? "active" : "";
+    const shortTitle = liveRun.question.length > 34 ? liveRun.question.slice(0, 34) + "…" : liveRun.question;
+    html += `
+      <div class="session-item live-running ${liveActiveCls}" data-sid="__live_run__" role="button" tabindex="0">
+        <div class="session-item-title-row">
+          <span class="live-pulse-dot"></span>
+          <div class="session-item-title">${escapeHtml(shortTitle)}</div>
+        </div>
+        <div id="sidebar-live-meta" class="session-item-meta">
+          <span>${escapeHtml(prog.shortStatus)}</span>
+          <span>·</span>
+          <span>${prog.pct}%</span>
+          <span>·</span>
+          <span>${liveRun.elapsedSec.toFixed(1)}s</span>
+        </div>
+        <div class="session-mini-progress-track">
+          <div id="sidebar-live-bar" class="session-mini-progress-fill" style="width:${prog.pct}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!filteredHistory.length && !liveRun) {
     nav.innerHTML = `<div style="padding:12px 8px;font-size:12px;color:var(--ink-muted);">暂无历史决策记录。</div>`;
     return;
   }
 
-  nav.innerHTML = state.sessionsList
+  html += filteredHistory
     .map((s) => {
-      const activeCls = s.session_id === state.currentSessionId && state.currentView === "deliberation" ? "active" : "";
+      const activeCls =
+        !state.viewingLive && s.session_id === state.currentSessionId && state.currentView === "deliberation"
+          ? "active"
+          : "";
       const modeTag = MODE_NAMES[s.mode] || s.mode;
+      const statusSuffix =
+        s.status === "cancelled"
+          ? "已停止"
+          : s.status === "error"
+            ? "调用失败"
+            : `排序一致 ${s.consensus_index || 0}%`;
       return `
         <div class="session-item ${activeCls}" data-sid="${escapeHtml(s.session_id)}" role="button" tabindex="0">
           <div class="session-item-title">${escapeHtml(s.title)}</div>
           <div class="session-item-meta">
             <span>${escapeHtml(modeTag)}</span>
             <span>·</span>
-            <span>排序一致 ${s.consensus_index || 0}%</span>
+            <span>${escapeHtml(statusSuffix)}</span>
           </div>
           <button type="button" class="session-delete-btn" data-del="${escapeHtml(s.session_id)}" title="删除此档案">✕</button>
         </div>
@@ -1026,10 +1129,17 @@ function renderSessionList() {
     })
     .join("");
 
+  nav.innerHTML = html;
+
   nav.querySelectorAll("[data-sid]").forEach((item) => {
     item.addEventListener("click", async (e) => {
       if (e.target.closest("[data-del]")) return;
-      await loadHistoricalSession(item.dataset.sid);
+      const sid = item.dataset.sid;
+      if (sid === "__live_run__" || (state.liveRun && state.liveRun.active && sid === state.liveRun.sessionId)) {
+        returnToLiveRun();
+        return;
+      }
+      await loadHistoricalSession(sid);
     });
   });
 
@@ -1038,7 +1148,7 @@ function renderSessionList() {
       e.stopPropagation();
       const sid = delBtn.dataset.del;
       await removeSession(sid);
-      if (state.currentSessionId === sid) {
+      if (!state.viewingLive && state.currentSessionId === sid) {
         state.currentSessionId = null;
         switchView("compose");
       }
@@ -1125,6 +1235,7 @@ function renderAssignedRosterStrip(seats) {
 
 function renderPhaseStepper(phases, currentPhase, allDone = false) {
   const bar = el("phase-stepper");
+  if (!bar) return;
   const curIdx = phases.indexOf(currentPhase);
 
   const nodesHtml = phases
@@ -1144,18 +1255,262 @@ function renderPhaseStepper(phases, currentPhase, allDone = false) {
     })
     .join("");
 
-  bar.innerHTML = `${nodesHtml}<span id="live-elapsed-timer" class="stepper-timer">0.0s</span>`;
+  bar.innerHTML = nodesHtml;
+}
+
+function createLiveRunState(question, context, mode, autoAssignRoles, defaultPhases) {
+  return {
+    active: true,
+    sessionId: null,
+    question,
+    context: context || "",
+    mode: mode || "deep_debate",
+    liveMode: true,
+    rolesAutoAssigned: Boolean(autoAssignRoles),
+    phases: [...defaultPhases],
+    currentPhase: "assign_roles",
+    phaseEnteredAtMs: performance.now(),
+    startedAtMs: performance.now(),
+    elapsedSec: 0,
+    progressPct: 3,
+    statusText: "正在初始化参会 AI 并准备讨论…",
+    statusWarn: false,
+    seats: [],
+    proposalsBySeat: {}, // seat_id -> { seat_id, display_name, ..., content, streamText, ready, failed, error }
+    proposalOrder: [],
+    reviewsBySeat: {}, // reviewer_seat_id -> review
+    reviewSeatOrder: [],
+    rebuttalRounds: [], // [{ round_num, seats, turnsBySeat }]
+    votesBySeat: {},
+    voteSeatOrder: [],
+    scoreboard: null,
+    scoreboardStage: "",
+    convergenceCurve: [],
+    synthesis: { started: false, arbiter_name: "", content: "", streamText: "", ready: false, failed: false },
+    relays: {},
+    activeTab: "propose",
+    done: false,
+    aborted: false,
+    errorText: "",
+    finalMetrics: null,
+    finalConsensus: null,
+    finalKendall: null,
+  };
+}
+
+function computeLiveProgress(run) {
+  if (!run) {
+    return { pct: 0, label: "准备中…", shortStatus: "准备中", stateKind: "running" };
+  }
+  if (run.done) {
+    return {
+      pct: 100,
+      label: "✓ 讨论已完成",
+      shortStatus: "已完成",
+      stateKind: "done",
+    };
+  }
+  if (run.aborted) {
+    return {
+      pct: Math.max(5, Math.min(99, Math.round(run.progressPct || 10))),
+      label: "■ 讨论已手动停止",
+      shortStatus: "已停止",
+      stateKind: "aborted",
+    };
+  }
+  if (run.errorText) {
+    return {
+      pct: Math.max(5, Math.min(99, Math.round(run.progressPct || 10))),
+      label: "✕ 执行中断",
+      shortStatus: "已中断",
+      stateKind: "aborted",
+    };
+  }
+
+  const isFast = run.mode === "fast_council";
+  const ranges = isFast
+    ? { assign_roles: [0, 8], propose: [8, 48], critique: [48, 80], synthesize: [80, 98] }
+    : { assign_roles: [0, 6], propose: [6, 32], critique: [32, 54], rebuttal: [54, 76], vote: [76, 89], synthesize: [89, 98] };
+
+  const phase = run.currentPhase || "assign_roles";
+  const [start, end] = ranges[phase] || [0, 10];
+  const span = end - start;
+  const phaseSec = Math.max(0, (performance.now() - (run.phaseEnteredAtMs || run.startedAtMs)) / 1000);
+
+  let doneCount = 0;
+  let totalCount = Math.max(1, run.seats.length || 3);
+  let label = "准备中 · 正在初始化…";
+  let shortStatus = "准备中";
+  const totalPhases = run.phases.length;
+  const pIdx = run.phases.indexOf(phase);
+  const pPrefix = pIdx >= 0 ? `阶段 ${pIdx + 1}/${totalPhases} · ` : "";
+
+  if (phase === "assign_roles") {
+    const crawl = Math.min(0.85, 1 - Math.exp(-phaseSec / 10));
+    const pct = Math.max(run.progressPct, Math.min(end, Math.round(start + span * crawl)));
+    run.progressPct = pct;
+    return {
+      pct,
+      label: "准备中 · 正在根据你的问题自动分配讨论视角…",
+      shortStatus: "分配视角",
+      stateKind: "running",
+    };
+  }
+
+  if (phase === "propose") {
+    totalCount = Math.max(1, run.proposalOrder.length || run.seats.length || 3);
+    doneCount = run.proposalOrder.filter((sid) => run.proposalsBySeat[sid]?.ready).length;
+    label = `${pPrefix}独立发表观点（已完成 ${doneCount}/${totalCount} 位 AI）`;
+    shortStatus = `独立观点 ${doneCount}/${totalCount}`;
+  } else if (phase === "critique") {
+    totalCount = Math.max(1, run.reviewSeatOrder.length || run.seats.length || 3);
+    doneCount = run.reviewSeatOrder.filter((sid) => Boolean(run.reviewsBySeat[sid])).length;
+    label = `${pPrefix}匿名互评与挑刺（已完成 ${doneCount}/${totalCount} 位 AI）`;
+    shortStatus = `匿名互评 ${doneCount}/${totalCount}`;
+  } else if (phase === "rebuttal") {
+    const latestR = run.rebuttalRounds[run.rebuttalRounds.length - 1];
+    totalCount = Math.max(1, latestR?.seats?.length || run.seats.length || 3);
+    doneCount = latestR ? Object.keys(latestR.turnsBySeat || {}).length : 0;
+    const rLabel = latestR ? `第 ${latestR.round_num} 轮` : "";
+    label = `${pPrefix}${rLabel}正面回应与修正（已完成 ${doneCount}/${totalCount} 位 AI）`;
+    shortStatus = `回应修正 ${doneCount}/${totalCount}`;
+  } else if (phase === "vote") {
+    totalCount = Math.max(1, run.voteSeatOrder.length || run.seats.length || 3);
+    doneCount = run.voteSeatOrder.filter((sid) => Boolean(run.votesBySeat[sid])).length;
+    label = `${pPrefix}终局排序投票（已完成 ${doneCount}/${totalCount} 位 AI）`;
+    shortStatus = `终局投票 ${doneCount}/${totalCount}`;
+  } else if (phase === "synthesize") {
+    totalCount = 1;
+    doneCount = run.synthesis.ready ? 1 : 0;
+    label = `${pPrefix}正在综合各位 AI 的观点与分歧，生成最终建议…`;
+    shortStatus = "综合结论中";
+  }
+
+  const exactFrac = Math.min(1, doneCount / totalCount);
+  const remainingFrac = Math.max(0, 1 - exactFrac);
+  const perSeatSlice = Math.min(remainingFrac, 1 / totalCount);
+  const timeCrawl = perSeatSlice * 0.72 * (1 - Math.exp(-phaseSec / 28));
+  const rawPct = Math.min(end, Math.round(start + span * (exactFrac + timeCrawl)));
+  const pct = Math.max(run.progressPct, rawPct);
+  run.progressPct = pct;
+
+  return { pct, label, shortStatus, stateKind: "running" };
+}
+
+function updateProgressPanelDOM({ pct, label, elapsedText, phases, currentPhase, stateKind }) {
+  const fill = el("delib-progress-fill");
+  const bar = el("delib-progress-bar");
+  const pctNode = el("delib-progress-pct");
+  const labelNode = el("delib-progress-label");
+  const dot = el("delib-live-dot");
+  const timer = el("live-elapsed-timer");
+
+  const safePct = Math.max(0, Math.min(100, Math.round(pct)));
+  if (fill) {
+    fill.style.width = `${safePct}%`;
+    fill.classList.toggle("running", stateKind === "running");
+    fill.classList.toggle("aborted", stateKind === "aborted");
+  }
+  if (bar) bar.setAttribute("aria-valuenow", String(safePct));
+  if (pctNode) pctNode.textContent = `${safePct}%`;
+  if (labelNode && label) labelNode.textContent = label;
+  if (dot) {
+    dot.classList.toggle("done", stateKind === "done");
+    dot.classList.toggle("warn", stateKind === "aborted");
+  }
+  if (timer && elapsedText) timer.textContent = elapsedText;
+  if (phases && phases.length) {
+    renderPhaseStepper(phases, currentPhase, stateKind === "done");
+  }
+}
+
+function syncLiveNavigationUI() {
+  const run = state.liveRun;
+  const active = Boolean(run && run.active);
+  const viewing = isViewingLive();
+  const prog = active ? computeLiveProgress(run) : null;
+
+  // Topbar return pill: visible whenever running AND user is on another view/session
+  const pill = el("btn-live-run-pill");
+  if (pill) {
+    pill.hidden = !(active && !viewing);
+    if (active && !viewing && prog) {
+      const txt = el("live-run-pill-text");
+      if (txt) txt.textContent = `讨论进行中 · ${prog.shortStatus} (${prog.pct}%) · ${run.elapsedSec.toFixed(0)}s`;
+    }
+  }
+
+  // Compose background banner
+  const banner = el("compose-live-banner");
+  if (banner) {
+    banner.hidden = !(active && state.currentView === "compose");
+    if (active && prog) {
+      const bTxt = el("compose-live-banner-text");
+      if (bTxt) {
+        const shortQ = run.question.length > 26 ? run.question.slice(0, 26) + "…" : run.question;
+        bTxt.textContent = `后台讨论进行中：「${shortQ}」 · ${prog.shortStatus} (${prog.pct}%)`;
+      }
+      const bStop = el("btn-banner-stop-live");
+      if (bStop && !bStop.disabled) bStop.textContent = "■ 停止讨论";
+    }
+  }
+
+  // Topbar stop button: visible whenever active
+  const stopBtn = el("btn-stop-deliberation");
+  if (stopBtn) {
+    stopBtn.hidden = !active;
+    if (!active) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = "■ 停止讨论";
+    }
+  }
+
+  // Start button disabled while a live run is active
+  const startBtn = el("btn-start-deliberation");
+  if (startBtn) startBtn.disabled = active;
+
+  // Dynamic Settings back button text
+  const backBtn = el("btn-back-compose");
+  if (backBtn && state.currentView === "settings") {
+    const prev = state.lastNonSettingsView || {};
+    if (active && prev.viewingLive) {
+      backBtn.textContent = "← 返回正在进行的讨论";
+    } else if (prev.view === "deliberation" && prev.sessionId) {
+      backBtn.textContent = "← 返回讨论详情";
+    } else {
+      backBtn.textContent = "← 返回议事台";
+    }
+  }
+
+  // Lightweight in-place update of sidebar live card meta & mini bar
+  if (active && prog) {
+    const sbMeta = el("sidebar-live-meta");
+    if (sbMeta) {
+      sbMeta.innerHTML = `<span>${escapeHtml(prog.shortStatus)}</span><span>·</span><span>${prog.pct}%</span><span>·</span><span>${run.elapsedSec.toFixed(1)}s</span>`;
+    }
+    const sbBar = el("sidebar-live-bar");
+    if (sbBar) sbBar.style.width = `${prog.pct}%`;
+  }
 }
 
 function startElapsedTimer() {
   stopElapsedTimer();
   state.startTimeMs = performance.now();
   state.timerHandle = setInterval(() => {
-    const node = el("live-elapsed-timer");
-    if (node) {
-      node.textContent = `${((performance.now() - state.startTimeMs) / 1000).toFixed(1)}s`;
+    const run = state.liveRun;
+    if (!run || !run.active) return;
+    run.elapsedSec = (performance.now() - run.startedAtMs) / 1000;
+    const prog = computeLiveProgress(run);
+    if (isViewingLive()) {
+      updateProgressPanelDOM({
+        pct: prog.pct,
+        label: prog.label,
+        elapsedText: `${run.elapsedSec.toFixed(1)}s`,
+        stateKind: prog.stateKind,
+      });
     }
-  }, 100);
+    syncLiveNavigationUI();
+  }, 250);
 }
 
 function stopElapsedTimer(finalSec) {
@@ -1172,6 +1527,7 @@ function stopElapsedTimer(finalSec) {
 function appendManualRelayCard(relay) {
   const zone = el("manual-relay-zone");
   zone.hidden = false;
+  if (el(`relay-card-${relay.relay_id}`)) return;
 
   const card = document.createElement("div");
   card.id = `relay-card-${relay.relay_id}`;
@@ -1243,335 +1599,648 @@ function setPhaseStatusNote(text, isWarn = false) {
 
 function setRunningUI(running) {
   state.isRunning = running;
-  const startBtn = el("btn-start-deliberation");
-  if (startBtn) startBtn.disabled = running;
-  const stopBtn = el("btn-stop-deliberation");
-  if (stopBtn) {
-    stopBtn.hidden = !running;
-    stopBtn.disabled = false;
-    stopBtn.textContent = "■ 停止讨论";
+  syncLiveNavigationUI();
+}
+
+function buildProposalCardHTML(p, isWaiting = false) {
+  const cardCls = p.failed ? "delib-card delib-card-error" : "delib-card";
+  let bodyHtml = "";
+  if (p.failed) {
+    bodyHtml = `<div class="delib-error-box"><strong>模型调用失败（未计入本轮讨论）：</strong>${escapeHtml(p.error || "未返回有效内容")}</div>`;
+  } else if (p.ready) {
+    bodyHtml = renderMarkdown(p.content || "");
+  } else if (p.streamText) {
+    bodyHtml = renderMarkdown(p.streamText);
+  } else {
+    bodyHtml = isWaiting ? "等待开始思考…" : "正在独立思考与组织观点…";
+  }
+  const cursorCls = !p.ready && !p.failed ? "streaming-cursor" : "";
+  return `
+    <div id="prop-card-${escapeHtml(p.seat_id)}" class="${cardCls}">
+      <div class="delib-card-head">
+        <div>
+          <strong>${escapeHtml(p.display_name)}</strong>
+          <div id="prop-stance-${escapeHtml(p.seat_id)}" style="font-size:12px;color:var(--accent-primary);">
+            ${escapeHtml(p.stance_name || "")} ${p.routed_note ? `· <span style="color:var(--ink-muted);">${escapeHtml(p.routed_note)}</span>` : ""}
+          </div>
+        </div>
+        <span class="alias-pill">方案 ${escapeHtml(p.alias || "")}</span>
+      </div>
+      <div id="prop-body-${escapeHtml(p.seat_id)}" class="md-prose ${cursorCls}">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function hydrateLiveRunDOM(run) {
+  if (!run) return;
+  resetDeliberationDOM(run.question, run.context, run.mode);
+  const engineBadge = run.liveMode ? "真实模型讨论" : "离线演示沙盒";
+  const roleBadge = run.rolesAutoAssigned ? `<span class="alias-pill">✨ 自动分配视角</span>` : "";
+  el("active-session-meta").innerHTML = `
+    <span class="alias-pill">${escapeHtml(MODE_NAMES[run.mode] || run.mode)}</span>
+    <span class="alias-pill">${escapeHtml(engineBadge)}</span>
+    ${roleBadge}
+  `;
+  renderAssignedRosterStrip(run.seats || []);
+
+  // Manual relays
+  for (const rel of Object.values(run.relays || {})) {
+    appendManualRelayCard(rel);
+  }
+
+  // Progress panel & stepper
+  const prog = computeLiveProgress(run);
+  const elapsedStr = run.done && typeof run.finalMetrics?.duration_sec === "number"
+    ? `总耗时 ${run.finalMetrics.duration_sec.toFixed(1)}s`
+    : `${run.elapsedSec.toFixed(1)}s`;
+  updateProgressPanelDOM({
+    pct: prog.pct,
+    label: prog.label,
+    elapsedText: elapsedStr,
+    phases: run.phases,
+    currentPhase: run.currentPhase === "assign_roles" ? run.phases[0] : run.currentPhase,
+    stateKind: prog.stateKind,
+  });
+  setPhaseStatusNote(run.statusText, run.statusWarn);
+
+  // Phase 1 proposals
+  const propHtml = run.proposalOrder
+    .map((sid) => run.proposalsBySeat[sid])
+    .filter(Boolean)
+    .map((p) => buildProposalCardHTML(p, run.currentPhase === "assign_roles"))
+    .join("");
+  el("panel-propose").innerHTML = propHtml;
+  const doneProps = run.proposalOrder.filter((sid) => run.proposalsBySeat[sid]?.ready).length;
+  el("count-propose").textContent = String(doneProps);
+
+  // Phase 2 reviews
+  const revHtml = run.reviewSeatOrder
+    .map((sid) => {
+      const rev = run.reviewsBySeat[sid];
+      if (rev) return buildReviewCardHTML(rev);
+      const seat = run.seats.find((s) => s.seat_id === sid) || { seat_id: sid, display_name: sid };
+      return `
+        <div id="crit-wait-${escapeHtml(seat.seat_id)}" class="delib-card delib-card-waiting">
+          <div class="delib-card-head">
+            <strong>评审席 · ${escapeHtml(seat.display_name)}</strong>
+            <span class="alias-pill">评审中…</span>
+          </div>
+          <div style="font-size:13px;color:var(--ink-muted);">正在匿名审阅各方观点并挑出盲点…</div>
+        </div>
+      `;
+    })
+    .join("");
+  el("panel-critique").innerHTML = revHtml;
+  el("count-critique").textContent = String(Object.keys(run.reviewsBySeat).length);
+
+  // Phase 3 rebuttals
+  let rebCount = 0;
+  el("panel-rebuttal").innerHTML = run.rebuttalRounds
+    .map((rr) => {
+      const cardsHtml = (rr.seats || [])
+        .map((seat) => {
+          const turn = rr.turnsBySeat?.[seat.seat_id];
+          if (turn) {
+            rebCount++;
+            return buildRebuttalCardHTML(turn);
+          }
+          return `
+            <div id="reb-wait-${rr.round_num}-${escapeHtml(seat.seat_id)}" class="delib-card delib-card-waiting">
+              <div class="delib-card-head">
+                <strong>${escapeHtml(seat.display_name)}（方案 ${escapeHtml(seat.alias)}）</strong>
+                <span class="alias-pill">回应中…</span>
+              </div>
+              <div style="font-size:13px;color:var(--ink-muted);">正在回应他人质疑并修正观点…</div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div id="rebuttal-round-box-${rr.round_num}">
+          <div class="section-caption" style="margin-bottom:8px;">第 ${rr.round_num} 轮正面回应与观点修正</div>
+          <div id="rebuttal-grid-${rr.round_num}" class="proposals-grid">${cardsHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+  el("count-rebuttal").textContent = String(rebCount);
+
+  // Phase 4 votes
+  const voteHtml = run.voteSeatOrder
+    .map((sid) => {
+      const v = run.votesBySeat[sid];
+      if (v) return buildVoteCardHTML(v);
+      const seat = run.seats.find((s) => s.seat_id === sid) || { seat_id: sid, display_name: sid };
+      return `
+        <div id="vote-wait-${escapeHtml(seat.seat_id)}" class="delib-card delib-card-waiting">
+          <div class="delib-card-head">
+            <strong>评委 · ${escapeHtml(seat.display_name)}</strong>
+            <span class="alias-pill">投票中…</span>
+          </div>
+          <div style="font-size:13px;color:var(--ink-muted);">正在比较终版方案并给出排序票…</div>
+        </div>
+      `;
+    })
+    .join("");
+  el("panel-vote").innerHTML = voteHtml;
+  el("count-vote").textContent = String(Object.keys(run.votesBySeat).length);
+
+  // Scoreboard & Telemetry
+  state.convergenceCurve = [...(run.convergenceCurve || [])];
+  if (run.scoreboard) {
+    state.latestScoreboard = run.scoreboard;
+    renderTelemetryPanels(run.scoreboard, run.scoreboardStage || "盲评初筛");
+  }
+
+  // Synthesis / Error
+  if (run.errorText) {
+    el("dossier-container").hidden = false;
+    el("dossier-markdown").classList.remove("streaming-cursor");
+    el("dossier-markdown").innerHTML = `<div class="delib-error-box">执行中断：${escapeHtml(run.errorText)}</div>`;
+  } else if (run.synthesis.started || run.synthesis.ready) {
+    el("dossier-container").hidden = false;
+    el("dossier-arbiter-title").textContent = run.synthesis.ready
+      ? (run.synthesis.arbiter_name || "综合决策建议")
+      : "正在综合各位 AI 的观点、分歧与风险…";
+    el("dossier-markdown").classList.toggle("streaming-cursor", !run.synthesis.ready);
+    const synBody = run.synthesis.ready ? run.synthesis.content : run.synthesis.streamText;
+    el("dossier-markdown").innerHTML = synBody
+      ? renderMarkdown(synBody)
+      : `<p style="color:var(--ink-muted);">正在整理最终结论与可执行建议，请稍候…</p>`;
+  }
+
+  switchInspectorTab(run.activeTab || "propose");
+  if (run.done && run.sessionId) {
+    enablePostSessionActions(run.sessionId, run.finalConsensus, run.finalKendall);
+  }
+}
+
+function returnToLiveRun() {
+  if (!state.liveRun) return;
+  state.viewingLive = true;
+  state.currentSessionId = state.liveRun.sessionId;
+  hydrateLiveRunDOM(state.liveRun);
+  renderSessionList();
+  syncLiveNavigationUI();
+}
+
+async function runStreamPipeline(url, payload, question, context, mode, autoAssignRoles) {
+  const defaultPhases =
+    mode === "fast_council"
+      ? ["propose", "critique", "synthesize"]
+      : ["propose", "critique", "rebuttal", "vote", "synthesize"];
+
+  state.liveRun = createLiveRunState(question, context, mode, autoAssignRoles, defaultPhases);
+  state.viewingLive = true;
+  state.currentSessionId = null;
+  state.abortController = new AbortController();
+
+  setRunningUI(true);
+  hydrateLiveRunDOM(state.liveRun);
+  renderSessionList();
+  startElapsedTimer();
+
+  try {
+    await streamSSEPost(
+      url,
+      payload,
+      (evt) => {
+        handleStreamEvent(evt);
+      },
+      state.abortController.signal
+    );
+  } catch (err) {
+    const run = state.liveRun;
+    if (run) {
+      if (err.name === "AbortError") {
+        run.aborted = true;
+        run.statusText = "讨论已手动停止，已保留停止前的真实内容。";
+        run.statusWarn = true;
+      } else {
+        run.errorText = err.message || String(err);
+      }
+      if (isViewingLive()) hydrateLiveRunDOM(run);
+    }
+  } finally {
+    if (state.liveRun) {
+      state.liveRun.active = false;
+      state.liveRun.elapsedSec = (performance.now() - state.liveRun.startedAtMs) / 1000;
+    }
+    setRunningUI(false);
+    stopElapsedTimer(state.liveRun?.finalMetrics?.duration_sec);
+    await refreshSessionsList();
+    syncLiveNavigationUI();
   }
 }
 
 async function launchDeliberation(payload) {
-  setRunningUI(true);
-  state.abortController = new AbortController();
-
-  resetDeliberationDOM(payload.question, payload.context, payload.mode);
-  const defaultPhases =
-    payload.mode === "fast_council"
-      ? ["propose", "critique", "synthesize"]
-      : ["propose", "critique", "rebuttal", "vote", "synthesize"];
-  renderPhaseStepper(defaultPhases, "propose", false);
-  setPhaseStatusNote("正在初始化参会 AI 并准备讨论…");
-  startElapsedTimer();
-
-  let activePhases = defaultPhases;
-  try {
-    await streamSSEPost(
-      "/api/deliberate/stream",
-      payload,
-      (evt) => {
-        activePhases = handleStreamEvent(evt, activePhases);
-      },
-      state.abortController.signal
-    );
-  } catch (err) {
-    if (err.name === "AbortError") {
-      setPhaseStatusNote("讨论已手动停止，已保留停止前的真实内容。", true);
-    } else {
-      el("dossier-container").hidden = false;
-      el("dossier-markdown").innerHTML = `<div class="delib-error-box">执行中断：${escapeHtml(err.message)}</div>`;
-    }
-  } finally {
-    setRunningUI(false);
-    stopElapsedTimer();
-    await refreshSessionsList();
-  }
+  await runStreamPipeline(
+    "/api/deliberate/stream",
+    payload,
+    payload.question,
+    payload.context,
+    payload.mode,
+    payload.auto_assign_roles
+  );
 }
 
 async function launchFollowUp(parentSessionId, constraint) {
-  setRunningUI(true);
-  state.abortController = new AbortController();
-  resetDeliberationDOM(`【补充条件再讨论】${constraint}`, `延续前序讨论 ${parentSessionId}`, "deep_debate");
-  const phases = ["propose", "critique", "rebuttal", "vote", "synthesize"];
-  renderPhaseStepper(phases, "propose", false);
-  setPhaseStatusNote("正在根据你补充的新条件重新组织讨论…");
-  startElapsedTimer();
-
-  let activePhases = phases;
-  try {
-    await streamSSEPost(
-      `/api/sessions/${encodeURIComponent(parentSessionId)}/followup/stream`,
-      { constraint, mode: "deep_debate", rebuttal_rounds: 1 },
-      (evt) => {
-        activePhases = handleStreamEvent(evt, activePhases);
-      },
-      state.abortController.signal
-    );
-  } catch (err) {
-    if (err.name === "AbortError") {
-      setPhaseStatusNote("讨论已手动停止。", true);
-    } else {
-      el("dossier-container").hidden = false;
-      el("dossier-markdown").innerHTML = `<div class="delib-error-box">执行中断：${escapeHtml(err.message)}</div>`;
-    }
-  } finally {
-    setRunningUI(false);
-    stopElapsedTimer();
-    await refreshSessionsList();
-  }
+  await runStreamPipeline(
+    `/api/sessions/${encodeURIComponent(parentSessionId)}/followup/stream`,
+    { constraint, mode: "deep_debate", rebuttal_rounds: 1 },
+    `【补充条件再讨论】${constraint}`,
+    `延续前序讨论 ${parentSessionId}`,
+    "deep_debate",
+    false
+  );
 }
 
-function handleStreamEvent(evt, activePhases) {
+function handleStreamEvent(evt) {
+  const run = state.liveRun;
+  if (!run) return;
+  const live = isViewingLive();
+
   switch (evt.type) {
     case "session_init": {
-      state.currentSessionId = evt.session_id;
-      activePhases = evt.phases || activePhases;
-      const engineBadge = evt.live_mode ? "真实模型讨论" : "离线演示沙盒";
-      const roleBadge = evt.roles_auto_assigned ? `<span class="alias-pill">✨ 自动分配视角</span>` : "";
-      el("active-session-meta").innerHTML = `
-        <span class="alias-pill">${escapeHtml(MODE_NAMES[evt.mode] || evt.mode)}</span>
-        <span class="alias-pill">${escapeHtml(engineBadge)}</span>
-        ${roleBadge}
-      `;
-      renderAssignedRosterStrip(evt.seats || []);
-      el("panel-propose").innerHTML = (evt.seats || [])
-        .map(
-          (s) => `
-          <div id="prop-card-${escapeHtml(s.seat_id)}" class="delib-card">
-            <div class="delib-card-head">
-              <div>
-                <strong>${escapeHtml(s.display_name)}</strong>
-                <div id="prop-stance-${escapeHtml(s.seat_id)}" style="font-size:12px;color:var(--accent-primary);">
-                  ${escapeHtml(s.stance_name)} ${s.routed_note ? `· <span style="color:var(--ink-muted);">${escapeHtml(s.routed_note)}</span>` : ""}
-                </div>
-              </div>
-              <span class="alias-pill">方案 ${escapeHtml(s.alias)}</span>
-            </div>
-            <div id="prop-body-${escapeHtml(s.seat_id)}" class="md-prose streaming-cursor">等待开始思考…</div>
-          </div>
-        `
-        )
-        .join("");
-      return activePhases;
+      run.sessionId = evt.session_id;
+      run.liveMode = Boolean(evt.live_mode);
+      run.rolesAutoAssigned = Boolean(evt.roles_auto_assigned);
+      run.phases = evt.phases || run.phases;
+      run.seats = evt.seats || [];
+      run.proposalOrder = run.seats.map((s) => s.seat_id);
+      for (const s of run.seats) {
+        run.proposalsBySeat[s.seat_id] = {
+          ...s,
+          content: "",
+          streamText: "",
+          ready: false,
+          failed: false,
+          error: "",
+        };
+      }
+      if (live) {
+        state.currentSessionId = evt.session_id;
+        hydrateLiveRunDOM(run);
+      }
+      refreshSessionsList().catch(() => {});
+      syncLiveNavigationUI();
+      return;
     }
 
     case "roles_assigned": {
       const seats = evt.seats || [];
-      renderAssignedRosterStrip(seats);
+      run.seats = seats;
       for (const s of seats) {
-        const stNode = el(`prop-stance-${s.seat_id}`);
-        if (stNode) {
-          stNode.innerHTML = `${escapeHtml(s.stance_name)} ${s.routed_note ? `· <span style="color:var(--ink-muted);">${escapeHtml(s.routed_note)}</span>` : ""}`;
+        if (run.proposalsBySeat[s.seat_id]) {
+          run.proposalsBySeat[s.seat_id].stance_name = s.stance_name;
+          run.proposalsBySeat[s.seat_id].role_reason = s.role_reason;
+          run.proposalsBySeat[s.seat_id].routed_note = s.routed_note;
         }
       }
-      return activePhases;
+      if (live) {
+        renderAssignedRosterStrip(seats);
+        for (const s of seats) {
+          const stNode = el(`prop-stance-${s.seat_id}`);
+          if (stNode) {
+            stNode.innerHTML = `${escapeHtml(s.stance_name)} ${s.routed_note ? `· <span style="color:var(--ink-muted);">${escapeHtml(s.routed_note)}</span>` : ""}`;
+          }
+        }
+      }
+      return;
     }
 
-    case "manual_relay_needed":
-      appendManualRelayCard(evt.relay);
-      return activePhases;
+    case "manual_relay_needed": {
+      if (evt.relay?.relay_id) run.relays[evt.relay.relay_id] = evt.relay;
+      if (live) appendManualRelayCard(evt.relay);
+      return;
+    }
 
-    case "manual_relay_done":
-      removeManualRelayCard(evt.relay_id);
-      return activePhases;
+    case "manual_relay_done": {
+      delete run.relays[evt.relay_id];
+      if (live) removeManualRelayCard(evt.relay_id);
+      return;
+    }
 
     case "phase_start": {
+      run.currentPhase = evt.phase;
+      run.phaseEnteredAtMs = performance.now();
       if (evt.phase === "assign_roles") {
-        setPhaseStatusNote(evt.subtitle || "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…");
-        return activePhases;
+        run.statusText = evt.subtitle || "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…";
+        run.statusWarn = false;
+      } else {
+        run.statusText = `${evt.title || PHASE_LABELS[evt.phase] || evt.phase}：${evt.subtitle || "正在进行中…"}`;
+        run.statusWarn = false;
       }
-      renderPhaseStepper(activePhases, evt.phase, false);
-      setPhaseStatusNote(`${evt.title || PHASE_LABELS[evt.phase] || evt.phase}：${evt.subtitle || "正在进行中…"}`);
 
       if (evt.phase === "propose") {
-        switchInspectorTab("propose");
-        document.querySelectorAll('[id^="prop-body-"]').forEach((n) => {
-          if (n.textContent.includes("等待开始")) n.textContent = "正在独立思考与组织观点…";
-        });
+        run.activeTab = "propose";
       } else if (evt.phase === "critique") {
-        switchInspectorTab("critique");
-        const seats = evt.seats || [];
-        if (seats.length && !el("panel-critique").children.length) {
-          el("panel-critique").innerHTML = seats
-            .map(
-              (s) => `
-              <div id="crit-wait-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
-                <div class="delib-card-head">
-                  <strong>评审席 · ${escapeHtml(s.display_name)}</strong>
-                  <span class="alias-pill">评审中…</span>
-                </div>
-                <div style="font-size:13px;color:var(--ink-muted);">正在匿名审阅各方观点并挑出盲点…</div>
-              </div>
-            `
-            )
-            .join("");
-        }
+        run.activeTab = "critique";
+        run.reviewSeatOrder = (evt.seats || run.seats || []).map((s) => s.seat_id);
       } else if (evt.phase === "rebuttal") {
-        switchInspectorTab("rebuttal");
+        run.activeTab = "rebuttal";
       } else if (evt.phase === "vote") {
-        switchInspectorTab("vote");
-        const seats = evt.seats || [];
-        if (seats.length && !el("panel-vote").children.length) {
-          el("panel-vote").innerHTML = seats
-            .map(
-              (s) => `
-              <div id="vote-wait-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
-                <div class="delib-card-head">
-                  <strong>评委 · ${escapeHtml(s.display_name)}</strong>
-                  <span class="alias-pill">投票中…</span>
-                </div>
-                <div style="font-size:13px;color:var(--ink-muted);">正在比较终版方案并给出排序票…</div>
-              </div>
-            `
-            )
-            .join("");
-        }
+        run.activeTab = "vote";
+        run.voteSeatOrder = (evt.seats || run.seats || []).map((s) => s.seat_id);
       } else if (evt.phase === "synthesize") {
-        el("dossier-container").hidden = false;
-        el("dossier-arbiter-title").textContent = "正在综合各位 AI 的观点、分歧与风险…";
-        el("dossier-markdown").classList.add("streaming-cursor");
-        if (!state.liveSynthesisRaw) {
-          el("dossier-markdown").innerHTML = `<p style="color:var(--ink-muted);">正在整理最终结论与可执行建议，请稍候…</p>`;
+        run.synthesis.started = true;
+      }
+
+      const prog = computeLiveProgress(run);
+      if (live) {
+        updateProgressPanelDOM({
+          pct: prog.pct,
+          label: prog.label,
+          elapsedText: `${run.elapsedSec.toFixed(1)}s`,
+          phases: run.phases,
+          currentPhase: evt.phase === "assign_roles" ? run.phases[0] : evt.phase,
+          stateKind: prog.stateKind,
+        });
+        setPhaseStatusNote(run.statusText, run.statusWarn);
+
+        if (evt.phase === "propose") {
+          switchInspectorTab("propose");
+          document.querySelectorAll('[id^="prop-body-"]').forEach((n) => {
+            if (n.textContent.includes("等待开始")) n.textContent = "正在独立思考与组织观点…";
+          });
+        } else if (evt.phase === "critique") {
+          switchInspectorTab("critique");
+          const seats = evt.seats || run.seats || [];
+          if (seats.length && !el("panel-critique").children.length) {
+            el("panel-critique").innerHTML = seats
+              .map(
+                (s) => `
+                <div id="crit-wait-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
+                  <div class="delib-card-head">
+                    <strong>评审席 · ${escapeHtml(s.display_name)}</strong>
+                    <span class="alias-pill">评审中…</span>
+                  </div>
+                  <div style="font-size:13px;color:var(--ink-muted);">正在匿名审阅各方观点并挑出盲点…</div>
+                </div>
+              `
+              )
+              .join("");
+          }
+        } else if (evt.phase === "rebuttal") {
+          switchInspectorTab("rebuttal");
+        } else if (evt.phase === "vote") {
+          switchInspectorTab("vote");
+          const seats = evt.seats || run.seats || [];
+          if (seats.length && !el("panel-vote").children.length) {
+            el("panel-vote").innerHTML = seats
+              .map(
+                (s) => `
+                <div id="vote-wait-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
+                  <div class="delib-card-head">
+                    <strong>评委 · ${escapeHtml(s.display_name)}</strong>
+                    <span class="alias-pill">投票中…</span>
+                  </div>
+                  <div style="font-size:13px;color:var(--ink-muted);">正在比较终版方案并给出排序票…</div>
+                </div>
+              `
+              )
+              .join("");
+          }
+        } else if (evt.phase === "synthesize") {
+          el("dossier-container").hidden = false;
+          el("dossier-arbiter-title").textContent = "正在综合各位 AI 的观点、分歧与风险…";
+          el("dossier-markdown").classList.add("streaming-cursor");
+          if (!run.synthesis.streamText) {
+            el("dossier-markdown").innerHTML = `<p style="color:var(--ink-muted);">正在整理最终结论与可执行建议，请稍候…</p>`;
+          }
         }
       }
-      return activePhases;
+      syncLiveNavigationUI();
+      return;
     }
 
     case "seat_stream": {
       if (evt.phase === "propose") {
-        state.liveProposalStreams[evt.seat_id] = (state.liveProposalStreams[evt.seat_id] || "") + evt.delta;
-        const bodyNode = el(`prop-body-${evt.seat_id}`);
-        if (bodyNode) bodyNode.innerHTML = renderMarkdown(state.liveProposalStreams[evt.seat_id]);
-      } else if (evt.phase.startsWith("rebuttal_")) {
-        const key = `${evt.phase}_${evt.seat_id}`;
-        state.liveRebuttalStreams[key] = (state.liveRebuttalStreams[key] || "") + evt.delta;
-        const rNode = el(`reb-stream-${key}`);
-        if (rNode) rNode.innerHTML = renderMarkdown(state.liveRebuttalStreams[key]);
+        const entry = run.proposalsBySeat[evt.seat_id];
+        if (entry) entry.streamText = (entry.streamText || "") + evt.delta;
+        if (live && entry) {
+          const bodyNode = el(`prop-body-${evt.seat_id}`);
+          if (bodyNode) bodyNode.innerHTML = renderMarkdown(entry.streamText);
+        }
       }
-      return activePhases;
+      return;
     }
 
     case "proposal_ready": {
       const p = evt.proposal;
-      const cardNode = el(`prop-card-${p.seat_id}`);
-      const bodyNode = el(`prop-body-${p.seat_id}`);
-      if (bodyNode) {
-        bodyNode.classList.remove("streaming-cursor");
-        if (p.failed) {
-          if (cardNode) cardNode.classList.add("delib-card-error");
-          bodyNode.innerHTML = `<div class="delib-error-box"><strong>模型调用失败（未计入本轮讨论）：</strong>${escapeHtml(p.error || "未返回有效内容")}</div>`;
-        } else {
-          bodyNode.innerHTML = renderMarkdown(p.content);
+      run.proposalsBySeat[p.seat_id] = { ...p, ready: true, streamText: p.content || "" };
+      if (!run.proposalOrder.includes(p.seat_id)) run.proposalOrder.push(p.seat_id);
+      const prog = computeLiveProgress(run);
+      if (live) {
+        const cardNode = el(`prop-card-${p.seat_id}`);
+        const bodyNode = el(`prop-body-${p.seat_id}`);
+        if (bodyNode) {
+          bodyNode.classList.remove("streaming-cursor");
+          if (p.failed) {
+            if (cardNode) cardNode.classList.add("delib-card-error");
+            bodyNode.innerHTML = `<div class="delib-error-box"><strong>模型调用失败（未计入本轮讨论）：</strong>${escapeHtml(p.error || "未返回有效内容")}</div>`;
+          } else {
+            bodyNode.innerHTML = renderMarkdown(p.content);
+          }
         }
+        const doneCnt = run.proposalOrder.filter((sid) => run.proposalsBySeat[sid]?.ready).length;
+        el("count-propose").textContent = String(doneCnt);
+        updateProgressPanelDOM({ pct: prog.pct, label: prog.label, stateKind: prog.stateKind });
       }
-      el("count-propose").textContent = String(Number(el("count-propose").textContent || 0) + 1);
-      return activePhases;
+      syncLiveNavigationUI();
+      return;
     }
 
     case "review_ready": {
       const rev = evt.review;
-      const waitNode = el(`crit-wait-${rev.reviewer_seat_id}`);
-      if (waitNode) waitNode.outerHTML = buildReviewCardHTML(rev);
-      else el("panel-critique").insertAdjacentHTML("beforeend", buildReviewCardHTML(rev));
-      el("count-critique").textContent = String(Number(el("count-critique").textContent || 0) + 1);
-      return activePhases;
+      run.reviewsBySeat[rev.reviewer_seat_id] = rev;
+      if (!run.reviewSeatOrder.includes(rev.reviewer_seat_id)) run.reviewSeatOrder.push(rev.reviewer_seat_id);
+      const prog = computeLiveProgress(run);
+      if (live) {
+        const waitNode = el(`crit-wait-${rev.reviewer_seat_id}`);
+        if (waitNode) waitNode.outerHTML = buildReviewCardHTML(rev);
+        else el("panel-critique").insertAdjacentHTML("beforeend", buildReviewCardHTML(rev));
+        el("count-critique").textContent = String(Object.keys(run.reviewsBySeat).length);
+        updateProgressPanelDOM({ pct: prog.pct, label: prog.label, stateKind: prog.stateKind });
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     case "scoreboard_update": {
       const sb = evt.scoreboard;
-      state.latestScoreboard = sb;
       const stageLabel = evt.stage === "final" ? "终局投票" : "盲评初筛";
-      state.convergenceCurve.push({ stage: stageLabel, consensus_index: sb.consensus_index, kendalls_w: sb.kendalls_w });
-      renderTelemetryPanels(sb, stageLabel);
-      return activePhases;
+      run.scoreboard = sb;
+      run.scoreboardStage = stageLabel;
+      run.convergenceCurve.push({ stage: stageLabel, consensus_index: sb.consensus_index, kendalls_w: sb.kendalls_w });
+      if (live) {
+        state.latestScoreboard = sb;
+        state.convergenceCurve = [...run.convergenceCurve];
+        renderTelemetryPanels(sb, stageLabel);
+      }
+      return;
     }
 
     case "rebuttal_round_start": {
       const rNum = evt.round_num;
-      const seats = evt.seats || [];
-      const roundWrap = document.createElement("div");
-      roundWrap.id = `rebuttal-round-box-${rNum}`;
-      const waitHtml = seats
-        .map(
-          (s) => `
-          <div id="reb-wait-${rNum}-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
-            <div class="delib-card-head">
-              <strong>${escapeHtml(s.display_name)}（方案 ${escapeHtml(s.alias)}）</strong>
-              <span class="alias-pill">回应中…</span>
+      const seats = evt.seats || run.seats || [];
+      run.rebuttalRounds.push({ round_num: rNum, seats, turnsBySeat: {} });
+      run.phaseEnteredAtMs = performance.now();
+      const prog = computeLiveProgress(run);
+      if (live) {
+        const roundWrap = document.createElement("div");
+        roundWrap.id = `rebuttal-round-box-${rNum}`;
+        const waitHtml = seats
+          .map(
+            (s) => `
+            <div id="reb-wait-${rNum}-${escapeHtml(s.seat_id)}" class="delib-card delib-card-waiting">
+              <div class="delib-card-head">
+                <strong>${escapeHtml(s.display_name)}（方案 ${escapeHtml(s.alias)}）</strong>
+                <span class="alias-pill">回应中…</span>
+              </div>
+              <div style="font-size:13px;color:var(--ink-muted);">正在回应他人质疑并修正观点…</div>
             </div>
-            <div style="font-size:13px;color:var(--ink-muted);">正在回应他人质疑并修正观点…</div>
-          </div>
-        `
-        )
-        .join("");
-      roundWrap.innerHTML = `
-        <div class="section-caption" style="margin-bottom:8px;">第 ${rNum} 轮正面回应与观点修正</div>
-        <div id="rebuttal-grid-${rNum}" class="proposals-grid">${waitHtml}</div>
-      `;
-      el("panel-rebuttal").appendChild(roundWrap);
-      return activePhases;
+          `
+          )
+          .join("");
+        roundWrap.innerHTML = `
+          <div class="section-caption" style="margin-bottom:8px;">第 ${rNum} 轮正面回应与观点修正</div>
+          <div id="rebuttal-grid-${rNum}" class="proposals-grid">${waitHtml}</div>
+        `;
+        el("panel-rebuttal").appendChild(roundWrap);
+        updateProgressPanelDOM({ pct: prog.pct, label: prog.label, stateKind: prog.stateKind });
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     case "rebuttal_ready": {
       const t = evt.turn;
-      const waitNode = el(`reb-wait-${evt.round_num}-${t.seat_id}`);
-      if (waitNode) {
-        waitNode.outerHTML = buildRebuttalCardHTML(t);
-      } else {
-        const grid = el(`rebuttal-grid-${evt.round_num}`);
-        if (grid) grid.insertAdjacentHTML("beforeend", buildRebuttalCardHTML(t));
+      let rr = run.rebuttalRounds.find((x) => x.round_num === evt.round_num);
+      if (!rr) {
+        rr = { round_num: evt.round_num, seats: run.seats, turnsBySeat: {} };
+        run.rebuttalRounds.push(rr);
       }
-      el("count-rebuttal").textContent = String(Number(el("count-rebuttal").textContent || 0) + 1);
-      return activePhases;
+      rr.turnsBySeat[t.seat_id] = t;
+      const prog = computeLiveProgress(run);
+      if (live) {
+        const waitNode = el(`reb-wait-${evt.round_num}-${t.seat_id}`);
+        if (waitNode) {
+          waitNode.outerHTML = buildRebuttalCardHTML(t);
+        } else {
+          const grid = el(`rebuttal-grid-${evt.round_num}`);
+          if (grid) grid.insertAdjacentHTML("beforeend", buildRebuttalCardHTML(t));
+        }
+        let totalReb = 0;
+        for (const r of run.rebuttalRounds) totalReb += Object.keys(r.turnsBySeat || {}).length;
+        el("count-rebuttal").textContent = String(totalReb);
+        updateProgressPanelDOM({ pct: prog.pct, label: prog.label, stateKind: prog.stateKind });
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     case "vote_ready": {
       const v = evt.vote;
-      const waitNode = el(`vote-wait-${v.voter_seat_id}`);
-      if (waitNode) waitNode.outerHTML = buildVoteCardHTML(v);
-      else el("panel-vote").insertAdjacentHTML("beforeend", buildVoteCardHTML(v));
-      el("count-vote").textContent = String(Number(el("count-vote").textContent || 0) + 1);
-      return activePhases;
+      run.votesBySeat[v.voter_seat_id] = v;
+      if (!run.voteSeatOrder.includes(v.voter_seat_id)) run.voteSeatOrder.push(v.voter_seat_id);
+      const prog = computeLiveProgress(run);
+      if (live) {
+        const waitNode = el(`vote-wait-${v.voter_seat_id}`);
+        if (waitNode) waitNode.outerHTML = buildVoteCardHTML(v);
+        else el("panel-vote").insertAdjacentHTML("beforeend", buildVoteCardHTML(v));
+        el("count-vote").textContent = String(Object.keys(run.votesBySeat).length);
+        updateProgressPanelDOM({ pct: prog.pct, label: prog.label, stateKind: prog.stateKind });
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     case "synthesis_stream": {
-      state.liveSynthesisRaw += evt.delta;
-      el("dossier-container").hidden = false;
-      el("dossier-markdown").innerHTML = renderMarkdown(state.liveSynthesisRaw);
-      return activePhases;
+      run.synthesis.started = true;
+      run.synthesis.streamText += evt.delta;
+      if (live) {
+        el("dossier-container").hidden = false;
+        el("dossier-markdown").innerHTML = renderMarkdown(run.synthesis.streamText);
+      }
+      return;
     }
 
     case "synthesis_ready": {
       const syn = evt.synthesis;
-      el("dossier-container").hidden = false;
-      el("dossier-arbiter-title").textContent = syn.arbiter_name || "综合决策建议";
-      el("dossier-markdown").classList.remove("streaming-cursor");
-      el("dossier-markdown").innerHTML = renderMarkdown(syn.content);
-      return activePhases;
+      run.synthesis = {
+        started: true,
+        ready: true,
+        arbiter_name: syn.arbiter_name || "综合决策建议",
+        content: syn.content || "",
+        streamText: syn.content || "",
+        failed: Boolean(syn.failed),
+      };
+      if (live) {
+        el("dossier-container").hidden = false;
+        el("dossier-arbiter-title").textContent = run.synthesis.arbiter_name;
+        el("dossier-markdown").classList.remove("streaming-cursor");
+        el("dossier-markdown").innerHTML = renderMarkdown(run.synthesis.content);
+      }
+      return;
     }
 
     case "session_aborted": {
-      setPhaseStatusNote(evt.reason || "讨论已手动停止。", true);
-      stopElapsedTimer();
-      return activePhases;
+      run.aborted = true;
+      run.active = false;
+      run.statusText = evt.reason || "讨论已手动停止。";
+      run.statusWarn = true;
+      if (live) {
+        const prog = computeLiveProgress(run);
+        updateProgressPanelDOM({
+          pct: prog.pct,
+          label: prog.label,
+          elapsedText: `${run.elapsedSec.toFixed(1)}s`,
+          stateKind: "aborted",
+        });
+        setPhaseStatusNote(run.statusText, true);
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     case "session_complete": {
-      renderPhaseStepper(activePhases, "synthesize", true);
-      setPhaseStatusNote("");
-      stopElapsedTimer(evt.metrics?.duration_sec);
+      run.done = true;
+      run.active = false;
+      run.progressPct = 100;
+      run.statusText = "";
+      run.statusWarn = false;
+      run.finalMetrics = evt.metrics || null;
+      run.finalConsensus = evt.consensus_index;
+      run.finalKendall = evt.kendalls_w;
       if (evt.metrics?.convergence_curve) {
-        state.convergenceCurve = evt.metrics.convergence_curve;
-        if (state.latestScoreboard) renderTelemetryPanels(state.latestScoreboard, "最终共识");
+        run.convergenceCurve = evt.metrics.convergence_curve;
       }
-      enablePostSessionActions(evt.session_id, evt.consensus_index, evt.kendalls_w);
-      return activePhases;
+      if (live) {
+        const durText = typeof evt.metrics?.duration_sec === "number"
+          ? `总耗时 ${evt.metrics.duration_sec.toFixed(1)}s`
+          : `${run.elapsedSec.toFixed(1)}s`;
+        updateProgressPanelDOM({
+          pct: 100,
+          label: "✓ 讨论已完成",
+          elapsedText: durText,
+          phases: run.phases,
+          currentPhase: "synthesize",
+          stateKind: "done",
+        });
+        setPhaseStatusNote("");
+        if (run.scoreboard) {
+          state.convergenceCurve = [...run.convergenceCurve];
+          renderTelemetryPanels(run.scoreboard, "最终共识");
+        }
+        enablePostSessionActions(evt.session_id, evt.consensus_index, evt.kendalls_w);
+      }
+      syncLiveNavigationUI();
+      return;
     }
 
     default:
-      return activePhases;
+      return;
   }
 }
 
@@ -1717,6 +2386,7 @@ function buildVoteCardHTML(v) {
 
 async function loadHistoricalSession(sessionId) {
   const sess = await fetchSessionById(sessionId);
+  state.viewingLive = false;
   state.currentSessionId = sess.session_id;
   resetDeliberationDOM(sess.question, sess.context, sess.mode);
   renderSessionList();
@@ -1725,8 +2395,17 @@ async function loadHistoricalSession(sessionId) {
     sess.mode === "fast_council"
       ? ["propose", "critique", "synthesize"]
       : ["propose", "critique", "rebuttal", "vote", "synthesize"];
-  renderPhaseStepper(phases, "synthesize", true);
-  stopElapsedTimer(sess.metrics?.duration_sec);
+  const durStr = typeof sess.metrics?.duration_sec === "number" ? `总耗时 ${sess.metrics.duration_sec.toFixed(1)}s` : "";
+  const isCompleted = !sess.status || sess.status === "completed";
+  updateProgressPanelDOM({
+    pct: isCompleted ? 100 : 60,
+    label: sess.status === "cancelled" ? "■ 该次讨论已手动停止" : (sess.status === "error" || sess.status === "partial_error" ? "⚠ 部分阶段出现异常" : "✓ 讨论已完成"),
+    elapsedText: durStr,
+    phases,
+    currentPhase: "synthesize",
+    stateKind: isCompleted ? "done" : "aborted",
+  });
+  syncLiveNavigationUI();
 
   const engineBadge = sess.live_mode ? "真实模型讨论" : "离线演示沙盒";
   el("active-session-meta").innerHTML = `
