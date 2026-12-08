@@ -50,7 +50,7 @@
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
         </button>
-        <span id="app-version-tag" class="rail-version">v2.2.0</span>
+        <span id="app-version-tag" class="rail-version">v2.3.0</span>
       </div>
     </aside>
 
@@ -124,13 +124,14 @@
                   </div>
                 </div>
                 <div class="ai-picker-links">
-                  <button id="btn-toggle-custom-ai" type="button" class="link-subtle-btn">＋ 自定义模型</button>
-                  <button id="btn-goto-settings-inline" type="button" class="link-subtle-btn">配置路径 / API →</button>
+                  <button id="btn-toggle-custom-ai" type="button" class="link-subtle-btn">＋ 临时指定模型</button>
+                  <button id="btn-goto-settings-inline" type="button" class="link-subtle-btn">管理 / 激活模型 →</button>
                 </div>
               </div>
 
-              <!-- Quick-toggle AI Chips -->
+              <!-- Quick-toggle Valid & Activated AI Chips (or Clean Cold-Start State) -->
               <div id="ai-picker-chips" class="ai-chips-grid"></div>
+              <div id="ai-picker-empty" class="ai-empty-state" hidden></div>
 
               <!-- Optional Inline Add Custom Model Mini-Bar -->
               <div id="custom-ai-bar" class="custom-ai-bar" hidden>
@@ -303,13 +304,13 @@
             <div id="subscription-cards-list" class="stack-col" style="gap: 10px;"></div>
 
             <!-- Local Ollama -->
-            <div class="sub-card" style="margin-top: 10px;">
+            <div class="sub-card" style="margin-top: 10px;" data-provider-card="ollama">
               <div class="sub-card-head">
                 <label class="inline-check-label">
                   <input id="chk-ollama-enabled" type="checkbox" />
                   <strong>本地 Ollama 开源模型</strong>
                 </label>
-                <span class="sub-status-tag">局域网 / 本机推理</span>
+                <span id="ollama-active-count" class="sub-status-tag">局域网 / 本机推理</span>
               </div>
               <div class="path-input-row">
                 <input
@@ -319,8 +320,10 @@
                   value="http://localhost:11434/v1"
                   placeholder="http://localhost:11434/v1"
                 />
-                <button id="btn-test-ollama" type="button" class="btn-secondary">测试连接</button>
+                <button id="btn-fetch-ollama" type="button" class="btn-secondary">获取模型</button>
+                <button id="btn-test-ollama" type="button" class="btn-secondary">测试</button>
               </div>
+              <div id="provider-models-slot-ollama"></div>
             </div>
           </div>
 
@@ -328,8 +331,8 @@
           <div class="settings-section-card">
             <div class="settings-section-head">
               <div>
-                <h2>云端 API 密钥与自定义网关</h2>
-                <p>只需配置 1 个 OpenRouter 密钥即可驱动多家模型，也可分别填写各厂商官方 Key。</p>
+                <h2>云端 API 密钥与模型激活</h2>
+                <p>填入密钥后点击「获取模型」实时拉取该服务商最新模型，勾选激活即可出现在议事台。</p>
               </div>
               <label class="inline-check-label" style="font-size: 13px;">
                 <input id="chk-force-demo" type="checkbox" />
@@ -337,18 +340,21 @@
               </label>
             </div>
 
-            <div id="providers-primary-list" class="stack-col" style="gap: 8px;"></div>
+            <div id="providers-primary-list" class="stack-col" style="gap: 10px;"></div>
 
             <details id="providers-more-details" class="settings-accordion" style="margin-top: 10px;">
               <summary>展开更多国内与聚合服务商（硅基流动 / 通义千问 / Kimi / 智谱 / xAI）</summary>
-              <div id="providers-secondary-list" class="stack-col" style="gap: 8px; margin-top: 10px;"></div>
+              <div id="providers-secondary-list" class="stack-col" style="gap: 10px; margin-top: 10px;"></div>
             </details>
 
             <!-- Custom OpenAI-compatible Gateway -->
-            <div class="sub-card" style="margin-top: 12px;">
+            <div class="sub-card" style="margin-top: 12px;" data-provider-card="custom">
               <div class="sub-card-head">
                 <strong>自定义 OpenAI 兼容网关（OneAPI / vLLM / 中转站）</strong>
-                <button id="btn-test-custom" type="button" class="btn-secondary">测试连接</button>
+                <div style="display:flex;gap:6px;">
+                  <button id="btn-fetch-custom" type="button" class="btn-secondary">获取模型</button>
+                  <button id="btn-test-custom" type="button" class="btn-secondary">测试</button>
+                </div>
               </div>
               <div class="custom-gw-grid">
                 <div>
@@ -360,10 +366,11 @@
                   <input id="input-custom-key" type="password" class="provider-input" data-key-input="custom" placeholder="粘贴自定义网关密钥…" autocomplete="off" />
                 </div>
                 <div>
-                  <label class="field-mini-label" for="input-custom-model">默认模型名</label>
-                  <input id="input-custom-model" type="text" class="provider-input" placeholder="gpt-4o" />
+                  <label class="field-mini-label" for="input-custom-model">默认模型（可选）</label>
+                  <input id="input-custom-model" type="text" class="provider-input" placeholder="留空则从激活列表选取" />
                 </div>
               </div>
+              <div id="provider-models-slot-custom"></div>
             </div>
           </div>
 

@@ -1,10 +1,12 @@
 /**
- * Main interactive controller for 枢机 · Agora Council v2.2.0
- * Features: Streamlined AI chip picker, automatic role assignment, dedicated Settings page with native file picker.
+ * Main interactive controller for 枢机 · Agora Council v2.3.0
+ * Features: Live provider model list discovery, per-provider model activation, valid-only AI picker,
+ * automatic role assignment, and dedicated Settings page with native file picker.
  */
 
 import {
   fetchCatalog,
+  fetchProviderModels,
   fetchSessionById,
   fetchSessions,
   fetchSettings,
@@ -46,6 +48,11 @@ const state = {
   liveSynthesisRaw: "",
   convergenceCurve: [],
   latestScoreboard: null,
+  // Live fetched model objects per provider: { [pid]: [{id, name, is_chat}] }
+  liveModelCatalog: {},
+  openModelDrawers: new Set(),
+  modelSearchTerms: {},
+  showAllNonChat: {},
 };
 
 const PHASE_LABELS = {
@@ -63,24 +70,29 @@ const MODE_NAMES = {
 };
 
 const SUB_PROVIDER_IDS = new Set(["chatgpt_sub", "claude_sub", "antigravity_sub", "manual_relay"]);
+const LOCAL_SUB_IDS = ["chatgpt_sub", "claude_sub", "antigravity_sub"];
 const PRIMARY_API_IDS = ["openrouter", "openai", "anthropic", "gemini", "deepseek"];
 const SECONDARY_API_IDS = ["siliconflow", "qwen", "moonshot", "zhipu", "xai"];
 
-// Quick-toggle curated AI chips shown directly on the Compose screen
-const QUICK_AI_CANDIDATES = [
-  { key: "chatgpt_sub", display_name: "ChatGPT 订阅", provider: "chatgpt_sub", model: "default", tag: "本机" },
-  { key: "claude_sub", display_name: "Claude 订阅", provider: "claude_sub", model: "default", tag: "本机" },
-  { key: "antigravity_sub", display_name: "Antigravity 订阅", provider: "antigravity_sub", model: "default", tag: "本机" },
-  { key: "openai", display_name: "GPT-4o", provider: "openai", model: "gpt-4o", tag: "API" },
-  { key: "anthropic", display_name: "Claude Sonnet 4", provider: "anthropic", model: "claude-sonnet-4-20250514", tag: "API" },
-  { key: "gemini", display_name: "Gemini 2.5 Pro", provider: "gemini", model: "gemini-2.5-pro", tag: "API" },
-  { key: "deepseek", display_name: "DeepSeek-R1", provider: "deepseek", model: "deepseek-reasoner", tag: "API" },
-  { key: "qwen", display_name: "通义千问 Max", provider: "qwen", model: "qwen-max", tag: "API" },
-  { key: "moonshot", display_name: "Kimi K2", provider: "moonshot", model: "kimi-k2-0711-preview", tag: "API" },
-  { key: "zhipu", display_name: "智谱 GLM-4", provider: "zhipu", model: "glm-4-plus", tag: "API" },
-  { key: "ollama", display_name: "本地 Ollama", provider: "ollama", model: "qwen2.5:32b", tag: "本地" },
-  { key: "manual_relay", display_name: "网页粘贴接力", provider: "manual_relay", model: "网页窗口", tag: "免CLI" },
-];
+const PROVIDER_SHORT_LABELS = {
+  chatgpt_sub: "ChatGPT 订阅",
+  claude_sub: "Claude 订阅",
+  antigravity_sub: "Antigravity 订阅",
+  manual_relay: "网页接力",
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Gemini",
+  deepseek: "DeepSeek",
+  siliconflow: "硅基流动",
+  qwen: "通义千问",
+  moonshot: "Kimi",
+  zhipu: "智谱",
+  xai: "xAI",
+  ollama: "Ollama",
+  custom: "自定义",
+  demo: "沙盒",
+};
 
 const el = (id) => document.getElementById(id);
 
@@ -104,6 +116,15 @@ async function copyTextSafe(text, btnNode, doneLabel = "已复制 ✓") {
   }
 }
 
+function hydrateCachedModelsFromSettings() {
+  const fetched = state.settings?.fetched_models || {};
+  for (const [pid, ids] of Object.entries(fetched)) {
+    if (!state.liveModelCatalog[pid] && Array.isArray(ids) && ids.length > 0) {
+      state.liveModelCatalog[pid] = ids.map((id) => ({ id, name: id, is_chat: true }));
+    }
+  }
+}
+
 async function init() {
   initTheme();
   bindStaticEvents();
@@ -122,18 +143,18 @@ async function init() {
     state.subStatus = subStatus;
     state.health = healthRes || {};
     state.sessionsList = sessData.sessions || [];
+    hydrateCachedModelsFromSettings();
 
     if (state.health.version && el("app-version-tag")) {
       el("app-version-tag").textContent = `v${state.health.version}`;
     }
 
-    // Show download card in settings ONLY when running in non-standalone web server mode
     const isDesktopOrStandalone = Boolean(state.health.desktop_app || state.health.standalone_exe);
     if (el("web-downloads-card")) {
       el("web-downloads-card").hidden = isDesktopOrStandalone;
     }
 
-    initDefaultActiveSeats();
+    syncActiveSeatsWithValidModels(true);
     populateCustomAIProviderSelect();
     updateEngineStatusPill();
     renderAIPicker();
@@ -149,7 +170,7 @@ async function init() {
 
 function isProviderReady(providerId) {
   if (providerId === "manual_relay") return true;
-  if (SUB_PROVIDER_IDS.has(providerId)) {
+  if (LOCAL_SUB_IDS.includes(providerId)) {
     const info = state.subStatus?.subscriptions?.[providerId];
     return Boolean(info?.installed || info?.bridged);
   }
@@ -158,18 +179,138 @@ function isProviderReady(providerId) {
   return Boolean(state.settings?.providers?.[providerId]?.configured);
 }
 
-function initDefaultActiveSeats() {
-  const saved = state.settings?.default_seats;
-  if (Array.isArray(saved) && saved.length >= 2) {
-    // Deduplicate identical provider+model seats from legacy 4-seat defaults if needed
-    state.activeSeats = structuredClone(saved);
-  } else {
-    state.activeSeats = [
-      { seat_id: "seat_1", display_name: "ChatGPT 订阅", provider: "chatgpt_sub", model: "default", stance_id: "auto", stance_name: "自动分配", stance_prompt: "", temperature: 0.6 },
-      { seat_id: "seat_2", display_name: "Claude 订阅", provider: "claude_sub", model: "default", stance_id: "auto", stance_name: "自动分配", stance_prompt: "", temperature: 0.65 },
-      { seat_id: "seat_3", display_name: "Antigravity 订阅", provider: "antigravity_sub", model: "default", stance_id: "auto", stance_name: "自动分配", stance_prompt: "", temperature: 0.6 },
+function getEnabledModelsForProvider(pid) {
+  const enMap = state.settings?.enabled_models || {};
+  if (Object.prototype.hasOwnProperty.call(enMap, pid)) {
+    return Array.isArray(enMap[pid]) ? enMap[pid] : [];
+  }
+  // Detected local subscriptions default to ["default"] automatically until customized
+  if (LOCAL_SUB_IDS.includes(pid) && isProviderReady(pid)) {
+    return ["default"];
+  }
+  return [];
+}
+
+function formatModelDisplayName(pid, modelId) {
+  if (LOCAL_SUB_IDS.includes(pid)) {
+    const base = PROVIDER_SHORT_LABELS[pid] || pid;
+    return modelId === "default" ? base : `${base} (${modelId})`;
+  }
+  if (modelId.includes("/")) {
+    return modelId.split("/").pop();
+  }
+  return modelId;
+}
+
+/**
+ * Compute ONLY genuinely valid and user-activated models available for deliberation.
+ */
+function getAvailableValidModels() {
+  if (state.settings?.force_demo_mode) {
+    return [
+      { key: "demo::demo_a", display_name: "演练席 A", provider: "demo", model: "sandbox-a", tag: "沙盒" },
+      { key: "demo::demo_b", display_name: "演练席 B", provider: "demo", model: "sandbox-b", tag: "沙盒" },
+      { key: "demo::demo_c", display_name: "演练席 C", provider: "demo", model: "sandbox-c", tag: "沙盒" },
     ];
   }
+
+  const out = [];
+  // 1. Detected local subscriptions
+  for (const subId of LOCAL_SUB_IDS) {
+    if (!isProviderReady(subId)) continue;
+    const models = getEnabledModelsForProvider(subId);
+    for (const mid of models) {
+      out.push({
+        key: `${subId}::${mid}`,
+        display_name: formatModelDisplayName(subId, mid),
+        provider: subId,
+        model: mid,
+        tag: "本机",
+      });
+    }
+  }
+
+  // 2. Configured HTTP APIs, Ollama, and Custom Gateway — strictly user-activated models
+  const httpIds = [...PRIMARY_API_IDS, ...SECONDARY_API_IDS, "ollama", "custom"];
+  for (const pid of httpIds) {
+    if (!isProviderReady(pid)) continue;
+    const models = getEnabledModelsForProvider(pid);
+    const tag = PROVIDER_SHORT_LABELS[pid] || pid;
+    for (const mid of models) {
+      out.push({
+        key: `${pid}::${mid}`,
+        display_name: formatModelDisplayName(pid, mid),
+        provider: pid,
+        model: mid,
+        tag,
+      });
+    }
+  }
+
+  return out;
+}
+
+function getConfiguredButNoActivatedProviders() {
+  const list = [];
+  const httpIds = [...PRIMARY_API_IDS, ...SECONDARY_API_IDS, "ollama", "custom"];
+  for (const pid of httpIds) {
+    if (isProviderReady(pid) && getEnabledModelsForProvider(pid).length === 0) {
+      list.push(PROVIDER_SHORT_LABELS[pid] || pid);
+    }
+  }
+  return list;
+}
+
+function syncActiveSeatsWithValidModels(isInitial = false) {
+  const valid = getAvailableValidModels();
+  const validKeySet = new Set(valid.map((m) => `${m.provider}::${m.model}`));
+
+  if (state.settings?.force_demo_mode) {
+    state.activeSeats = valid.map((m, idx) => ({
+      seat_id: `seat_${idx + 1}`,
+      display_name: m.display_name,
+      provider: "demo",
+      model: m.model,
+      stance_id: "auto",
+      stance_name: "自动分配",
+      stance_prompt: "",
+      temperature: 0.6,
+    }));
+    return;
+  }
+
+  // Filter out invalid/stale seats while keeping valid seats and explicit manual_relay seats
+  const sourceSeats = isInitial && Array.isArray(state.settings?.default_seats)
+    ? structuredClone(state.settings.default_seats)
+    : state.activeSeats;
+
+  const kept = sourceSeats.filter(
+    (s) => s.provider === "manual_relay" || validKeySet.has(`${s.provider}::${s.model}`)
+  );
+
+  // If fewer than 2 seats remain, auto-fill from valid models (up to 4 distinct models)
+  if (kept.length < 2 && valid.length > 0) {
+    const existingKeys = new Set(kept.map((s) => `${s.provider}::${s.model}`));
+    for (const m of valid) {
+      if (kept.length >= 4) break;
+      const k = `${m.provider}::${m.model}`;
+      if (!existingKeys.has(k)) {
+        kept.push({
+          seat_id: `seat_${kept.length + 1}`,
+          display_name: m.display_name,
+          provider: m.provider,
+          model: m.model,
+          stance_id: "auto",
+          stance_name: "自动分配",
+          stance_prompt: "",
+          temperature: 0.6,
+        });
+        existingKeys.add(k);
+      }
+    }
+  }
+
+  state.activeSeats = kept;
   normalizeSeatIds();
 }
 
@@ -211,8 +352,15 @@ function switchView(viewName) {
     if (window.location.hash !== "#/settings") {
       history.replaceState(null, "", "#/settings");
     }
-  } else if (window.location.hash === "#/settings") {
-    history.replaceState(null, "", "#");
+  } else {
+    if (window.location.hash === "#/settings") {
+      history.replaceState(null, "", "#");
+    }
+    if (viewName === "compose") {
+      syncActiveSeatsWithValidModels(false);
+      populateCustomAIProviderSelect();
+      renderAIPicker();
+    }
   }
 }
 
@@ -270,16 +418,17 @@ function bindStaticEvents() {
     renderAIPicker();
   });
 
-  // Inline custom AI bar
+  // Inline temporary custom AI bar (restricted to configured providers + manual_relay)
   el("btn-toggle-custom-ai").addEventListener("click", () => {
+    populateCustomAIProviderSelect();
     const bar = el("custom-ai-bar");
     bar.hidden = !bar.hidden;
   });
 
   el("custom-ai-provider").addEventListener("change", () => {
     const pid = el("custom-ai-provider").value;
-    const rec = state.catalog.providers?.[pid]?.recommended_models?.[0] || "default";
-    el("custom-ai-model").value = rec;
+    const enabled = getEnabledModelsForProvider(pid);
+    el("custom-ai-model").value = enabled[0] || (pid === "manual_relay" ? "ChatGPT / Claude 窗口" : "");
   });
 
   el("btn-add-custom-ai").addEventListener("click", () => {
@@ -289,8 +438,7 @@ function bindStaticEvents() {
     }
     const provider = el("custom-ai-provider").value;
     const model = el("custom-ai-model").value.trim() || "default";
-    const provName = (state.catalog.providers?.[provider]?.name || provider).split(" (")[0];
-    const displayName = el("custom-ai-name").value.trim() || `${provName} · ${model}`;
+    const displayName = el("custom-ai-name").value.trim() || formatModelDisplayName(provider, model);
     state.activeSeats.push({
       seat_id: `seat_${state.activeSeats.length + 1}`,
       display_name: displayName,
@@ -336,7 +484,8 @@ function bindStaticEvents() {
     const context = el("input-context").value.trim();
     if (question.length < 2) return;
     if (state.activeSeats.length < 2) {
-      el("auto-role-hint").textContent = "请至少选择 2 位 AI 参会。";
+      el("auto-role-hint").hidden = false;
+      el("auto-role-hint").textContent = "请至少选择 2 位有效 AI 参会（可先在设置页激活模型，或点上方加开分身 / 开启演示沙盒）。";
       return;
     }
 
@@ -378,12 +527,17 @@ function bindStaticEvents() {
       state.settings = await fetchSettings();
       renderSettingsPage();
       updateEngineStatusPill();
-      renderAIPicker();
       el("settings-save-feedback").textContent = "✓ 本机环境扫描完成";
     } finally {
       btn.disabled = false;
       btn.textContent = "重新扫描";
     }
+  });
+
+  el("btn-fetch-ollama").addEventListener("click", () => {
+    handleFetchModelsForProvider("ollama", el("btn-fetch-ollama"), {
+      base_url: el("input-ollama-url").value.trim(),
+    });
   });
 
   el("btn-test-ollama").addEventListener("click", async () => {
@@ -398,8 +552,15 @@ function bindStaticEvents() {
       el("settings-save-feedback").textContent = res.ok ? `✓ Ollama: ${res.message}` : `✕ Ollama: ${res.message}`;
     } finally {
       btn.disabled = false;
-      btn.textContent = "测试连接";
+      btn.textContent = "测试";
     }
+  });
+
+  el("btn-fetch-custom").addEventListener("click", () => {
+    handleFetchModelsForProvider("custom", el("btn-fetch-custom"), {
+      base_url: el("input-custom-url").value.trim(),
+      api_key: el("input-custom-key").value.trim() || undefined,
+    });
   });
 
   el("btn-test-custom").addEventListener("click", async () => {
@@ -416,7 +577,7 @@ function bindStaticEvents() {
       el("settings-save-feedback").textContent = res.ok ? `✓ 自定义网关: ${res.message}` : `✕ 自定义网关: ${res.message}`;
     } finally {
       btn.disabled = false;
-      btn.textContent = "测试连接";
+      btn.textContent = "测试";
     }
   });
 
@@ -439,7 +600,7 @@ function switchInspectorTab(tabKey) {
 }
 
 /* ==========================================================================
-   Engine Status Pill & Simplified AI Picker
+   Engine Status Pill & Valid-Only AI Picker
    ========================================================================== */
 
 function updateEngineStatusPill() {
@@ -449,60 +610,43 @@ function updateEngineStatusPill() {
   const s = state.settings;
   if (!s) return;
 
-  const subs = state.subStatus?.subscriptions || {};
-  const readySubs = Object.values(subs).filter((x) => x.installed || x.bridged);
-  const configuredApis = Object.entries(s.providers || {}).filter(
-    ([pid, p]) => p.configured && !SUB_PROVIDER_IDS.has(pid)
-  );
-  const totalConnected = readySubs.length + configuredApis.length;
+  const validModels = getAvailableValidModels();
+  const validCount = s.force_demo_mode ? 0 : validModels.length;
 
   if (badge) {
-    badge.textContent = String(totalConnected);
-    badge.classList.toggle("live", totalConnected > 0 && !s.force_demo_mode);
+    badge.textContent = String(validCount);
+    badge.classList.toggle("live", validCount > 0 && !s.force_demo_mode);
   }
-
-  const hasManualSeat = state.activeSeats.some((seat) => seat.provider === "manual_relay");
 
   if (s.force_demo_mode) {
     dot.classList.remove("live");
     txt.textContent = "演示沙盒模式 · 点此配置";
     return;
   }
-  if (readySubs.length > 0 && configuredApis.length > 0) {
+  if (validCount > 0) {
     dot.classList.add("live");
-    txt.textContent = `已连接 ${readySubs.length} 项本机订阅 + ${configuredApis.length} 个 API`;
-  } else if (readySubs.length > 0) {
-    dot.classList.add("live");
-    txt.textContent = `已连接本机订阅：${readySubs.map((x) => x.binary_name || x.id).join(" · ")}`;
-  } else if (configuredApis.length > 0) {
-    dot.classList.add("live");
-    txt.textContent = `已连接 ${configuredApis.length} 个模型 API`;
-  } else if (hasManualSeat) {
-    dot.classList.add("live");
-    txt.textContent = "网页粘贴接力模式";
+    txt.textContent = `已激活 ${validCount} 个可用模型 · 设置`;
   } else {
+    const unactivated = getConfiguredButNoActivatedProviders();
     dot.classList.remove("live");
-    txt.textContent = "未连接模型（当前沙盒演示）· 点此设置";
+    txt.textContent = unactivated.length > 0
+      ? `已连 ${unactivated[0]}，点此激活模型`
+      : "未激活模型 · 点此设置";
   }
 }
 
 function populateCustomAIProviderSelect() {
   const sel = el("custom-ai-provider");
   if (!sel) return;
-  const providers = Object.values(state.catalog.providers || {});
-  sel.innerHTML = providers
-    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name.split(" (")[0])}</option>`)
+  const readyProviders = Object.values(state.catalog.providers || {}).filter((p) => isProviderReady(p.id));
+  sel.innerHTML = readyProviders
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(PROVIDER_SHORT_LABELS[p.id] || p.name.split(" (")[0])}</option>`)
     .join("");
-  const firstPid = providers[0]?.id;
+  const firstPid = readyProviders[0]?.id;
   if (firstPid) {
-    el("custom-ai-model").value = state.catalog.providers[firstPid]?.recommended_models?.[0] || "default";
+    const en = getEnabledModelsForProvider(firstPid);
+    el("custom-ai-model").value = en[0] || (firstPid === "manual_relay" ? "网页窗口" : "default");
   }
-}
-
-function findMatchingSeatIndex(cand) {
-  return state.activeSeats.findIndex(
-    (s) => s.provider === cand.provider && (cand.model === "default" || s.model === cand.model)
-  );
 }
 
 function renderAIPicker() {
@@ -510,70 +654,119 @@ function renderAIPicker() {
   el("btn-role-manual").classList.toggle("active", !state.autoAssignRoles);
   el("ai-selected-count").textContent = `已选 ${state.activeSeats.length} 位`;
 
-  // Sort candidates so already-connected local apps / configured APIs appear first
-  const sorted = [...QUICK_AI_CANDIDATES].sort((a, b) => {
-    const ar = isProviderReady(a.provider) && a.provider !== "manual_relay" ? 1 : 0;
-    const br = isProviderReady(b.provider) && b.provider !== "manual_relay" ? 1 : 0;
-    return br - ar;
-  });
+  const validModels = getAvailableValidModels();
+  const chipsContainer = el("ai-picker-chips");
+  const emptyBox = el("ai-picker-empty");
+  const hint = el("auto-role-hint");
+  const manualPanel = el("manual-roles-panel");
 
-  // Also include any custom seats not in QUICK_AI_CANDIDATES as removable selected chips
-  const customExtras = state.activeSeats.filter(
-    (s) => !QUICK_AI_CANDIDATES.some((c) => c.provider === s.provider && (c.model === "default" || c.model === s.model))
-  );
+  const isDemo = Boolean(state.settings?.force_demo_mode);
+  const manualSeats = state.activeSeats.filter((s) => s.provider === "manual_relay");
 
-  const chipsHtml = sorted
-    .map((cand) => {
-      const selected = findMatchingSeatIndex(cand) !== -1;
-      const ready = isProviderReady(cand.provider);
+  // Render chips ONLY for valid & activated models (+ any active clone/manual seats)
+  if (validModels.length === 0 && manualSeats.length === 0) {
+    chipsContainer.innerHTML = "";
+    emptyBox.hidden = false;
+    const unactivated = getConfiguredButNoActivatedProviders();
+    const msg = unactivated.length > 0
+      ? `检测到已配置 <strong>${escapeHtml(unactivated.join("、"))}</strong>，但尚未拉取并勾选激活模型。`
+      : "尚未连接或激活任何可用 AI 模型。前往设置填写本地应用路径，或填入 API 密钥并获取激活模型。";
+
+    emptyBox.innerHTML = `
+      <span>${msg}</span>
+      <div class="ai-empty-actions">
+        <button type="button" class="btn-primary" id="btn-empty-goto-settings" style="padding:5px 12px;font-size:12.5px;">前往设置并激活模型</button>
+        <button type="button" class="btn-secondary" id="btn-empty-enable-demo">使用演示沙盒体验</button>
+        <button type="button" class="btn-secondary" id="btn-empty-add-relay">网页粘贴接力</button>
+      </div>
+    `;
+
+    el("btn-empty-goto-settings")?.addEventListener("click", () => openSettingsPage());
+    el("btn-empty-enable-demo")?.addEventListener("click", async () => {
+      state.settings = await saveSettings({ force_demo_mode: true });
+      syncActiveSeatsWithValidModels(false);
+      updateEngineStatusPill();
+      renderAIPicker();
+    });
+    el("btn-empty-add-relay")?.addEventListener("click", () => {
+      state.activeSeats = [
+        { seat_id: "seat_1", display_name: "ChatGPT 窗口", provider: "manual_relay", model: "ChatGPT 窗口", stance_id: "auto", stance_name: "自动分配", stance_prompt: "", temperature: 0.6 },
+        { seat_id: "seat_2", display_name: "Claude 窗口", provider: "manual_relay", model: "Claude 窗口", stance_id: "auto", stance_name: "自动分配", stance_prompt: "", temperature: 0.65 },
+      ];
+      renderAIPicker();
+      updateEngineStatusPill();
+    });
+
+    hint.hidden = true;
+    manualPanel.hidden = true;
+    return;
+  }
+
+  // Render valid model chips
+  const selectedCounts = {};
+  for (const s of state.activeSeats) {
+    const k = `${s.provider}::${s.model}`;
+    selectedCounts[k] = (selectedCounts[k] || 0) + 1;
+  }
+
+  const chipsHtml = validModels
+    .map((m) => {
+      const k = `${m.provider}::${m.model}`;
+      const cnt = selectedCounts[k] || 0;
+      const selected = cnt > 0;
+      const multiBadge = cnt > 1 ? ` ×${cnt}` : "";
       return `
         <button
           type="button"
           class="ai-chip ${selected ? "selected" : ""}"
-          data-cand-key="${escapeHtml(cand.key)}"
-          title="${ready ? "已就绪" : "尚未配置（可在设置页填入路径或密钥，未配置时将自动路由或沙盒兜底）"}"
+          data-valid-prov="${escapeHtml(m.provider)}"
+          data-valid-model="${escapeHtml(m.model)}"
+          data-valid-name="${escapeHtml(m.display_name)}"
+          title="${escapeHtml(m.provider)} · ${escapeHtml(m.model)}"
         >
-          <span class="ai-chip-dot ${ready ? "ready" : ""}"></span>
-          <span>${escapeHtml(cand.display_name)}</span>
-          <span class="ai-chip-sub">${escapeHtml(cand.tag)}</span>
+          <span class="ai-chip-dot ${isDemo ? "" : "ready"}"></span>
+          <span>${escapeHtml(m.display_name)}${multiBadge}</span>
+          <span class="ai-chip-sub">${escapeHtml(m.tag)}</span>
         </button>
       `;
     })
     .join("");
 
-  const customHtml = customExtras
+  const manualHtml = manualSeats
     .map((s) => `
-      <button type="button" class="ai-chip selected" data-remove-custom-seat="${escapeHtml(s.seat_id)}" title="点击移除此自定义席位">
-        <span class="ai-chip-dot ${isProviderReady(s.provider) ? "ready" : ""}"></span>
+      <button type="button" class="ai-chip selected" data-remove-seat-id="${escapeHtml(s.seat_id)}" title="点击移除此接力席位">
+        <span class="ai-chip-dot ready"></span>
         <span>${escapeHtml(s.display_name)}</span>
-        <span class="ai-chip-sub">✕</span>
+        <span class="ai-chip-sub">接力 ✕</span>
       </button>
     `)
     .join("");
 
-  el("ai-picker-chips").innerHTML = chipsHtml + customHtml;
+  chipsContainer.innerHTML = chipsHtml + manualHtml;
 
-  el("ai-picker-chips").querySelectorAll("[data-cand-key]").forEach((btn) => {
+  // Bind valid chip toggle
+  chipsContainer.querySelectorAll("[data-valid-prov]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const cand = QUICK_AI_CANDIDATES.find((c) => c.key === btn.dataset.candKey);
-      if (!cand) return;
-      const idx = findMatchingSeatIndex(cand);
+      const prov = btn.dataset.validProv;
+      const mod = btn.dataset.validModel;
+      const name = btn.dataset.validName;
+      const idx = state.activeSeats.findIndex((s) => s.provider === prov && s.model === mod);
       if (idx !== -1) {
-        if (state.activeSeats.length <= 2) {
-          el("auto-role-hint").textContent = "至少保留 2 位 AI 才能开展交叉思辨。";
-          return;
-        }
-        state.activeSeats.splice(idx, 1);
+        // Remove all matching instances if user unselects
+        const remaining = state.activeSeats.filter((s) => !(s.provider === prov && s.model === mod));
+        if (remaining.length < 1 && validModels.length <= 1) return;
+        state.activeSeats = remaining;
       } else {
         if (state.activeSeats.length >= 6) {
-          el("auto-role-hint").textContent = "最多同时选择 6 位 AI 参会。";
+          hint.hidden = false;
+          hint.textContent = "最多同时选择 6 位 AI 参会。";
           return;
         }
         state.activeSeats.push({
           seat_id: `seat_${state.activeSeats.length + 1}`,
-          display_name: cand.display_name,
-          provider: cand.provider,
-          model: cand.model,
+          display_name: name,
+          provider: prov,
+          model: mod,
           stance_id: "auto",
           stance_name: "自动分配",
           stance_prompt: "",
@@ -586,10 +779,9 @@ function renderAIPicker() {
     });
   });
 
-  el("ai-picker-chips").querySelectorAll("[data-remove-custom-seat]").forEach((btn) => {
+  chipsContainer.querySelectorAll("[data-remove-seat-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (state.activeSeats.length <= 2) return;
-      const sid = btn.dataset.removeCustomSeat;
+      const sid = btn.dataset.removeSeatId;
       state.activeSeats = state.activeSeats.filter((s) => s.seat_id !== sid);
       normalizeSeatIds();
       renderAIPicker();
@@ -597,17 +789,75 @@ function renderAIPicker() {
     });
   });
 
-  // Render auto-role hint OR manual role rows
-  const hint = el("auto-role-hint");
-  const manualPanel = el("manual-roles-panel");
+  // Helper strip when only 1 valid model is available (or active seats < 2)
+  if (!isDemo && state.activeSeats.length < 2) {
+    emptyBox.hidden = false;
+    const onlyModel = validModels[0];
+    emptyBox.innerHTML = `
+      <span>当前仅选中 ${state.activeSeats.length} 位 AI（至少需 2 席展开博弈）。</span>
+      <div class="ai-empty-actions">
+        ${onlyModel ? `<button type="button" class="btn-secondary" id="btn-clone-single-model">＋ 用 ${escapeHtml(onlyModel.display_name)} 加开不同视角分身</button>` : ""}
+        <button type="button" class="btn-secondary" id="btn-add-relay-seat">＋ 添加网页粘贴接力</button>
+        <button type="button" class="btn-secondary" id="btn-helper-goto-settings">激活更多模型 →</button>
+      </div>
+    `;
+    el("btn-clone-single-model")?.addEventListener("click", () => {
+      if (!onlyModel) return;
+      if (state.activeSeats.length === 0) {
+        state.activeSeats.push({
+          seat_id: "seat_1",
+          display_name: `${onlyModel.display_name} · 视角1`,
+          provider: onlyModel.provider,
+          model: onlyModel.model,
+          stance_id: "auto",
+          stance_name: "自动分配",
+          stance_prompt: "",
+          temperature: 0.6,
+        });
+      }
+      state.activeSeats.push({
+        seat_id: `seat_${state.activeSeats.length + 1}`,
+        display_name: `${onlyModel.display_name} · 视角${state.activeSeats.length + 1}`,
+        provider: onlyModel.provider,
+        model: onlyModel.model,
+        stance_id: "auto",
+        stance_name: "自动分配",
+        stance_prompt: "",
+        temperature: 0.65,
+      });
+      normalizeSeatIds();
+      renderAIPicker();
+    });
+    el("btn-add-relay-seat")?.addEventListener("click", () => {
+      state.activeSeats.push({
+        seat_id: `seat_${state.activeSeats.length + 1}`,
+        display_name: "网页窗口接力",
+        provider: "manual_relay",
+        model: "网页窗口",
+        stance_id: "auto",
+        stance_name: "自动分配",
+        stance_prompt: "",
+        temperature: 0.6,
+      });
+      normalizeSeatIds();
+      renderAIPicker();
+    });
+    el("btn-helper-goto-settings")?.addEventListener("click", () => openSettingsPage());
+  } else {
+    emptyBox.hidden = true;
+  }
+
+  // Auto-role hint or inline manual role selector
   if (state.autoAssignRoles) {
     const names = state.activeSeats.map((s) => s.display_name).join(" · ");
-    hint.textContent = `当前阵容：${names} — 发起讨论时，系统会根据议题自动为每位 AI 分配互补视角与职责。`;
-    hint.hidden = false;
+    hint.textContent = state.activeSeats.length >= 2
+      ? `参会阵容：${names} — 发起讨论时将根据议题自动分配互补职责。`
+      : "";
+    hint.hidden = !hint.textContent;
     manualPanel.hidden = true;
   } else {
     hint.hidden = true;
-    manualPanel.hidden = false;
+    manualPanel.hidden = state.activeSeats.length === 0;
     renderManualRoleRows();
   }
 }
@@ -628,7 +878,7 @@ function renderManualRoleRows() {
           <span style="font-weight:600;font-size:12.5px;">${escapeHtml(s.display_name)}</span>
           <input type="text" data-mr-field="model" value="${escapeHtml(s.model)}" placeholder="模型 ID" />
           <select data-mr-field="stance_id">${stanceOpts}</select>
-          <button type="button" class="btn-secondary" data-mr-remove="${idx}" ${state.activeSeats.length <= 2 ? "disabled" : ""} style="padding:4px 8px;font-size:11.5px;">移除</button>
+          <button type="button" class="btn-secondary" data-mr-remove="${idx}" style="padding:4px 8px;font-size:11.5px;">移除</button>
         </div>
       `;
     })
@@ -656,7 +906,6 @@ function renderManualRoleRows() {
 
   el("manual-roles-panel").querySelectorAll("[data-mr-remove]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (state.activeSeats.length <= 2) return;
       state.activeSeats.splice(Number(btn.dataset.mrRemove), 1);
       normalizeSeatIds();
       renderAIPicker();
@@ -1022,10 +1271,9 @@ function handleStreamEvent(evt, activePhases) {
       return activePhases;
     }
 
-    case "roles_assigned": {
+    case "roles_assigned":
       renderAssignedRosterStrip(evt.seats || []);
       return activePhases;
-    }
 
     case "manual_relay_needed":
       appendManualRelayCard(evt.relay);
@@ -1329,13 +1577,223 @@ async function loadHistoricalSession(sessionId) {
 }
 
 /* ==========================================================================
-   Dedicated Full Settings Page
+   Dedicated Full Settings Page + Live Model Discovery & Activation
    ========================================================================== */
 
 function renderSettingsPage() {
   renderSubscriptionCards();
   renderAPIKeySections();
+  renderProviderModelSlot("ollama");
+  renderProviderModelSlot("custom");
   renderAdvancedBridgeMCP();
+}
+
+async function toggleProviderModelActivation(pid, modelId) {
+  const cur = [...getEnabledModelsForProvider(pid)];
+  const idx = cur.indexOf(modelId);
+  if (idx !== -1) {
+    cur.splice(idx, 1);
+  } else {
+    cur.push(modelId);
+  }
+  state.settings = await saveSettings({ enabled_models: { [pid]: cur } });
+  hydrateCachedModelsFromSettings();
+  updateEngineStatusPill();
+  renderProviderModelSlot(pid);
+  if (LOCAL_SUB_IDS.includes(pid)) {
+    renderSubscriptionCards();
+  }
+  el("settings-save-feedback").textContent = idx !== -1
+    ? `已停用 ${modelId}`
+    : `✓ 已激活模型 ${modelId}（已同步至议事台）`;
+}
+
+async function handleFetchModelsForProvider(pid, btnNode, extraParams = {}) {
+  const orig = btnNode ? btnNode.textContent : "获取模型";
+  if (btnNode) {
+    btnNode.disabled = true;
+    btnNode.textContent = "拉取中…";
+  }
+  try {
+    // If user typed a new API key or custom/ollama URL before clicking "获取模型", auto-save it first so configured=true!
+    const autoSaveDelta = {};
+    if (extraParams.api_key) {
+      autoSaveDelta.keys = { [pid]: extraParams.api_key };
+    }
+    if (pid === "custom" && extraParams.base_url) {
+      autoSaveDelta.custom_base_url = extraParams.base_url;
+    }
+    if (pid === "ollama" && extraParams.base_url) {
+      autoSaveDelta.ollama_base_url = extraParams.base_url;
+      autoSaveDelta.ollama_enabled = true;
+    }
+    if (Object.keys(autoSaveDelta).length > 0) {
+      state.settings = await saveSettings(autoSaveDelta);
+    }
+
+    const res = await fetchProviderModels({
+      provider: pid,
+      api_key: extraParams.api_key,
+      base_url: extraParams.base_url,
+    });
+    if (!res.ok) {
+      el("settings-save-feedback").textContent = `✕ ${PROVIDER_SHORT_LABELS[pid] || pid}: ${res.message}`;
+      // Still open drawer so user can add manual model IDs even if /models is unsupported
+      state.openModelDrawers.add(pid);
+      renderProviderModelSlot(pid);
+      return;
+    }
+    state.liveModelCatalog[pid] = res.models || [];
+    state.openModelDrawers.add(pid);
+    state.settings = await fetchSettings();
+    hydrateCachedModelsFromSettings();
+    updateEngineStatusPill();
+    if (pid === "ollama") el("chk-ollama-enabled").checked = Boolean(state.settings.ollama_enabled);
+    renderProviderModelSlot(pid);
+    el("settings-save-feedback").textContent = `✓ ${PROVIDER_SHORT_LABELS[pid] || pid}: ${res.message}，点击模型即可激活`;
+  } catch (err) {
+    el("settings-save-feedback").textContent = `✕ 拉取失败：${err.message}`;
+  } finally {
+    if (btnNode) {
+      btnNode.disabled = false;
+      btnNode.textContent = orig;
+    }
+  }
+}
+
+function renderProviderModelSlot(pid) {
+  const slot = el(`provider-models-slot-${pid}`);
+  if (!slot) return;
+
+  const enabled = getEnabledModelsForProvider(pid);
+  const catalog = state.liveModelCatalog[pid] || [];
+  const isOpen = state.openModelDrawers.has(pid);
+
+  if (pid === "ollama" && el("ollama-active-count")) {
+    el("ollama-active-count").textContent = enabled.length > 0 ? `已激活 ${enabled.length} 个模型` : "局域网 / 本机推理";
+    el("ollama-active-count").classList.toggle("ready", enabled.length > 0);
+  }
+
+  const enabledHtml = enabled.length > 0
+    ? `
+      <div class="enabled-models-strip">
+        <span style="font-size:11.5px;color:var(--ink-muted);">已激活：</span>
+        ${enabled.map((m) => `
+          <span class="enabled-model-pill">
+            <span>${escapeHtml(m)}</span>
+            <button type="button" data-deact-model="${escapeHtml(m)}" title="取消激活">✕</button>
+          </span>
+        `).join("")}
+        ${catalog.length > 0 && !isOpen ? `<button type="button" class="link-subtle-btn" data-toggle-drawer>展开已拉取的 ${catalog.length} 个模型 ▾</button>` : ""}
+      </div>
+    `
+    : (catalog.length > 0 && !isOpen
+        ? `<div><button type="button" class="link-subtle-btn" data-toggle-drawer>展开已拉取的 ${catalog.length} 个模型进行激活 ▾</button></div>`
+        : "");
+
+  let drawerHtml = "";
+  if (isOpen) {
+    const term = (state.modelSearchTerms[pid] || "").trim().toLowerCase();
+    const showAll = Boolean(state.showAllNonChat[pid]);
+    const enabledSet = new Set(enabled);
+
+    const filtered = catalog.filter((m) => {
+      if (!showAll && !term && m.is_chat === false) return false;
+      if (!term) return true;
+      return m.id.toLowerCase().includes(term) || (m.name || "").toLowerCase().includes(term);
+    });
+    const visible = filtered.slice(0, 120);
+
+    drawerHtml = `
+      <div class="model-drawer">
+        <div class="model-drawer-toolbar">
+          <input type="text" data-model-search value="${escapeHtml(state.modelSearchTerms[pid] || "")}" placeholder="搜索模型（如 claude / gpt / gemini / deepseek）…" />
+          <label class="inline-check-label" style="font-size:11.5px;color:var(--ink-muted);">
+            <input type="checkbox" data-model-show-all ${showAll ? "checked" : ""} />
+            <span>含非对话模型</span>
+          </label>
+          <button type="button" class="btn-secondary" data-close-drawer style="padding:3px 8px;font-size:11.5px;">收起</button>
+        </div>
+        <div class="model-drawer-grid">
+          ${visible.length > 0
+            ? visible.map((m) => {
+                const act = enabledSet.has(m.id);
+                return `
+                  <button type="button" class="model-toggle-chip ${act ? "active" : ""}" data-toggle-model="${escapeHtml(m.id)}" title="${escapeHtml(m.name || m.id)}">
+                    <span>${act ? "✓" : "＋"}</span>
+                    <span>${escapeHtml(m.id)}</span>
+                  </button>
+                `;
+              }).join("")
+            : `<span style="font-size:12px;color:var(--ink-muted);">${catalog.length === 0 ? "暂无拉取到的模型，可在下方直接手动输入模型 ID 添加。" : "无匹配结果，请尝试更换搜索词或勾选「含非对话模型」。"}</span>`
+          }
+          ${filtered.length > visible.length ? `<span style="font-size:11.5px;color:var(--ink-muted);width:100%;">仅展示前 ${visible.length} 项（共 ${filtered.length} 项），请输入关键词筛选…</span>` : ""}
+        </div>
+        <div class="model-manual-add">
+          <input type="text" data-manual-model-input placeholder="未列出的模型？直接输入模型 ID 手动激活…" />
+          <button type="button" class="btn-secondary" data-manual-model-add style="padding:4px 10px;font-size:12px;">激活</button>
+        </div>
+      </div>
+    `;
+  }
+
+  slot.innerHTML = enabledHtml + drawerHtml;
+
+  slot.querySelectorAll("[data-deact-model]").forEach((btn) => {
+    btn.addEventListener("click", () => toggleProviderModelActivation(pid, btn.dataset.deactModel));
+  });
+  slot.querySelector("[data-toggle-drawer]")?.addEventListener("click", () => {
+    state.openModelDrawers.add(pid);
+    renderProviderModelSlot(pid);
+  });
+  slot.querySelector("[data-close-drawer]")?.addEventListener("click", () => {
+    state.openModelDrawers.delete(pid);
+    renderProviderModelSlot(pid);
+  });
+  const searchInp = slot.querySelector("[data-model-search]");
+  if (searchInp) {
+    searchInp.addEventListener("input", (e) => {
+      state.modelSearchTerms[pid] = e.target.value;
+      const pos = e.target.selectionStart;
+      renderProviderModelSlot(pid);
+      const nextInp = el(`provider-models-slot-${pid}`)?.querySelector("[data-model-search]");
+      if (nextInp) {
+        nextInp.focus();
+        nextInp.setSelectionRange(pos, pos);
+      }
+    });
+  }
+  slot.querySelector("[data-model-show-all]")?.addEventListener("change", (e) => {
+    state.showAllNonChat[pid] = e.target.checked;
+    renderProviderModelSlot(pid);
+  });
+  slot.querySelectorAll("[data-toggle-model]").forEach((btn) => {
+    btn.addEventListener("click", () => toggleProviderModelActivation(pid, btn.dataset.toggleModel));
+  });
+  const addBtn = slot.querySelector("[data-manual-model-add]");
+  const addInp = slot.querySelector("[data-manual-model-input]");
+  if (addBtn && addInp) {
+    const doAdd = async () => {
+      const mid = addInp.value.trim();
+      if (!mid) return;
+      const cur = [...getEnabledModelsForProvider(pid)];
+      if (!cur.includes(mid)) {
+        cur.push(mid);
+        state.settings = await saveSettings({ enabled_models: { [pid]: cur } });
+        updateEngineStatusPill();
+      }
+      addInp.value = "";
+      renderProviderModelSlot(pid);
+      el("settings-save-feedback").textContent = `✓ 已手动激活 ${mid}`;
+    };
+    addBtn.addEventListener("click", doAdd);
+    addInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        doAdd();
+      }
+    });
+  }
 }
 
 function renderSubscriptionCards() {
@@ -1345,6 +1803,7 @@ function renderSubscriptionCards() {
   el("subscription-cards-list").innerHTML = Object.values(subs)
     .map((info) => {
       const isReady = info.installed || info.bridged;
+      const enabled = getEnabledModelsForProvider(info.id);
       const statusText = info.installed
         ? `● 本机已就绪 (${info.binary_name})`
         : info.bridged
@@ -1353,6 +1812,23 @@ function renderSubscriptionCards() {
 
       const detectedNote = info.binary_path
         ? `<div style="font-size:11.5px;color:var(--ink-muted);font-family:var(--font-mono);word-break:break-all;">自动检测路径：${escapeHtml(info.binary_path)} ${info.version ? `(${escapeHtml(info.version)})` : ""}</div>`
+        : "";
+
+      const activePills = isReady
+        ? `
+          <div class="enabled-models-strip">
+            <span style="font-size:11.5px;color:var(--ink-muted);">已激活：</span>
+            ${enabled.length > 0
+              ? enabled.map((m) => `
+                  <span class="enabled-model-pill">
+                    <span>${m === "default" ? "订阅默认模型" : escapeHtml(m)}</span>
+                    <button type="button" data-sub-deact="${escapeHtml(info.id)}" data-sub-mod="${escapeHtml(m)}" title="停用">✕</button>
+                  </span>
+                `).join("")
+              : `<button type="button" class="link-subtle-btn" data-sub-enable-default="${escapeHtml(info.id)}">＋ 重新启用默认订阅模型</button>`
+            }
+          </div>
+        `
         : "";
 
       return `
@@ -1373,14 +1849,19 @@ function renderSubscriptionCards() {
             <button type="button" class="btn-secondary" data-pick-cli="${escapeHtml(info.id)}">浏览…</button>
             <button type="button" class="btn-secondary" data-test-sub="${escapeHtml(info.id)}">测试</button>
           </div>
+          ${activePills}
           <div class="sub-card-feedback" data-sub-fb="${escapeHtml(info.id)}"></div>
           <details class="sub-install-details">
-            <summary>查看安装与登录方式</summary>
+            <summary>安装命令 / 手动指定订阅模型 ID（可选）</summary>
             <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
               <div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(info.login_hint)}</div>
               <div class="code-cmd-bar">
                 <code>${escapeHtml(info.install_cmd)}</code>
                 <button type="button" class="btn-secondary" data-copy-subcmd="${escapeHtml(info.install_cmd)}" style="padding:2px 8px;font-size:11px;">复制</button>
+              </div>
+              <div class="model-manual-add" style="border-top:none;padding-top:2px;">
+                <input type="text" data-sub-add-input="${escapeHtml(info.id)}" placeholder="可选：添加指定 CLI 模型 ID（如 o3 / sonnet / gemini-2.5-pro）" />
+                <button type="button" class="btn-secondary" data-sub-add-btn="${escapeHtml(info.id)}" style="padding:4px 10px;font-size:12px;">激活</button>
               </div>
             </div>
           </details>
@@ -1389,7 +1870,29 @@ function renderSubscriptionCards() {
     })
     .join("");
 
-  // Native OS file picker button
+  el("subscription-cards-list").querySelectorAll("[data-sub-deact]").forEach((btn) => {
+    btn.addEventListener("click", () => toggleProviderModelActivation(btn.dataset.subDeact, btn.dataset.subMod));
+  });
+  el("subscription-cards-list").querySelectorAll("[data-sub-enable-default]").forEach((btn) => {
+    btn.addEventListener("click", () => toggleProviderModelActivation(btn.dataset.subEnableDefault, "default"));
+  });
+  el("subscription-cards-list").querySelectorAll("[data-sub-add-btn]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sid = btn.dataset.subAddBtn;
+      const inp = document.querySelector(`[data-sub-add-input="${sid}"]`);
+      const mid = inp ? inp.value.trim() : "";
+      if (!mid) return;
+      const cur = [...getEnabledModelsForProvider(sid)];
+      if (!cur.includes(mid)) {
+        cur.push(mid);
+        state.settings = await saveSettings({ enabled_models: { [sid]: cur } });
+        updateEngineStatusPill();
+        renderSubscriptionCards();
+      }
+      el("settings-save-feedback").textContent = `✓ 已激活订阅模型 ${mid}`;
+    });
+  });
+
   el("subscription-cards-list").querySelectorAll("[data-pick-cli]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const subId = btn.dataset.pickCli;
@@ -1415,7 +1918,6 @@ function renderSubscriptionCards() {
     });
   });
 
-  // Test subscription CLI button
   el("subscription-cards-list").querySelectorAll("[data-test-sub]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const subId = btn.dataset.testSub;
@@ -1445,31 +1947,38 @@ function renderSubscriptionCards() {
   });
 }
 
-function buildProviderRowHTML(p) {
+function buildProviderCardHTML(p) {
   const pStat = state.settings?.providers?.[p.id] || {};
+  const enabledCount = getEnabledModelsForProvider(p.id).length;
   const placeholder = pStat.configured
     ? `已保存 (${pStat.masked_key}) · 留空保持不变`
     : `粘贴 ${p.env_var || "API Key"}…`;
 
+  const statusMeta = pStat.configured
+    ? `<span style="color:var(--accent-primary);">● 已配置</span>${enabledCount > 0 ? ` · 已激活 ${enabledCount} 个模型` : " · 待获取激活模型"}`
+    : `未配置 · ${escapeHtml(p.badge)}`;
+
   return `
-    <div class="provider-row">
-      <div>
-        <div style="font-weight:600;font-size:13px;">${escapeHtml(p.name.split(" (")[0])}</div>
-        <div style="font-size:11.5px;color:var(--ink-muted);">
-          ${pStat.configured ? '<span style="color:var(--accent-primary);">● 已配置</span>' : "未配置"} · ${escapeHtml(p.badge)}
+    <div class="provider-card-wrap" data-provider-card="${escapeHtml(p.id)}">
+      <div class="provider-row">
+        <div>
+          <div style="font-weight:600;font-size:13px;">${escapeHtml(p.name.split(" (")[0])}</div>
+          <div style="font-size:11.5px;color:var(--ink-muted);">${statusMeta}</div>
+        </div>
+        <input
+          type="password"
+          class="provider-input"
+          data-key-input="${escapeHtml(p.id)}"
+          placeholder="${escapeHtml(placeholder)}"
+          autocomplete="off"
+        />
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn-secondary" data-fetch-models="${escapeHtml(p.id)}">获取模型</button>
+          <button type="button" class="btn-secondary" data-test-prov="${escapeHtml(p.id)}">测试</button>
+          ${pStat.configured ? `<button type="button" class="btn-secondary" data-clear-prov="${escapeHtml(p.id)}">清除</button>` : ""}
         </div>
       </div>
-      <input
-        type="password"
-        class="provider-input"
-        data-key-input="${escapeHtml(p.id)}"
-        placeholder="${escapeHtml(placeholder)}"
-        autocomplete="off"
-      />
-      <div style="display:flex;gap:6px;">
-        <button type="button" class="btn-secondary" data-test-prov="${escapeHtml(p.id)}">测试</button>
-        ${pStat.configured ? `<button type="button" class="btn-secondary" data-clear-prov="${escapeHtml(p.id)}">清除</button>` : ""}
-      </div>
+      <div id="provider-models-slot-${escapeHtml(p.id)}"></div>
     </div>
   `;
 }
@@ -1480,7 +1989,7 @@ function renderAPIKeySections() {
   el("input-ollama-url").value = s.ollama_base_url || "http://localhost:11434/v1";
   el("chk-ollama-enabled").checked = Boolean(s.ollama_enabled);
   el("input-custom-url").value = s.custom_base_url || "";
-  el("input-custom-model").value = s.custom_model_hint || "gpt-4o";
+  el("input-custom-model").value = s.custom_model_hint || "";
   const customStat = s.providers?.custom || {};
   el("input-custom-key").placeholder = customStat.configured
     ? `已保存 (${customStat.masked_key}) · 留空保持不变`
@@ -1490,14 +1999,27 @@ function renderAPIKeySections() {
   const primaryList = PRIMARY_API_IDS.map((id) => providers[id]).filter(Boolean);
   const secondaryList = SECONDARY_API_IDS.map((id) => providers[id]).filter(Boolean);
 
-  el("providers-primary-list").innerHTML = primaryList.map(buildProviderRowHTML).join("");
-  el("providers-secondary-list").innerHTML = secondaryList.map(buildProviderRowHTML).join("");
+  el("providers-primary-list").innerHTML = primaryList.map(buildProviderCardHTML).join("");
+  el("providers-secondary-list").innerHTML = secondaryList.map(buildProviderCardHTML).join("");
 
-  // Auto-open secondary accordion if any secondary provider is already configured
   const anySecConfigured = secondaryList.some((p) => s.providers?.[p.id]?.configured);
   if (anySecConfigured) el("providers-more-details").open = true;
 
+  for (const p of [...primaryList, ...secondaryList]) {
+    renderProviderModelSlot(p.id);
+  }
+
   const bindProviderButtons = (container) => {
+    container.querySelectorAll("[data-fetch-models]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.fetchModels;
+        const inp = document.querySelector(`[data-key-input="${pid}"]`);
+        handleFetchModelsForProvider(pid, btn, {
+          api_key: inp ? inp.value.trim() || undefined : undefined,
+        });
+      });
+    });
+
     container.querySelectorAll("[data-test-prov]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pid = btn.dataset.testProv;
@@ -1522,8 +2044,8 @@ function renderAPIKeySections() {
       btn.addEventListener("click", async () => {
         const pid = btn.dataset.clearProv;
         state.settings = await saveSettings({ keys: { [pid]: "" } });
+        state.openModelDrawers.delete(pid);
         updateEngineStatusPill();
-        renderAIPicker();
         renderAPIKeySections();
         el("settings-save-feedback").textContent = `已清除 ${pid} 密钥`;
       });
@@ -1568,7 +2090,7 @@ async function handleSaveSettings() {
     cli_paths: cliPathsDelta,
     force_demo_mode: el("chk-force-demo").checked,
     custom_base_url: el("input-custom-url").value.trim(),
-    custom_model_hint: el("input-custom-model").value.trim() || "gpt-4o",
+    custom_model_hint: el("input-custom-model").value.trim(),
     ollama_base_url: el("input-ollama-url").value.trim(),
     ollama_enabled: el("chk-ollama-enabled").checked,
     default_seats: state.activeSeats,
@@ -1580,8 +2102,9 @@ async function handleSaveSettings() {
   try {
     state.settings = await saveSettings(payload);
     state.subStatus = await fetchSubscriptionStatus();
+    hydrateCachedModelsFromSettings();
+    syncActiveSeatsWithValidModels(false);
     updateEngineStatusPill();
-    renderAIPicker();
     renderSettingsPage();
     el("settings-save-feedback").textContent = "✓ 设置已保存生效";
   } catch (err) {

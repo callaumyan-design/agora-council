@@ -110,8 +110,9 @@ async def test_local_subscription_cli_adapters_and_env_stripping(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_remote_laptop_bridge_dispatch_and_auto_upgrade():
+async def test_remote_laptop_bridge_dispatch_and_auto_upgrade(monkeypatch):
     """Verify a remote laptop running agora_local_bridge.py can fulfill subscription requests."""
+    monkeypatch.setattr("agora.local_cli.find_cli_binary", lambda *a, **kw: None)
     hub = LocalBridgeHub(pairing_token="agb_secret_test")
     assert hub.verify_token("agb_secret_test") is True
     assert hub.verify_token("wrong") is False

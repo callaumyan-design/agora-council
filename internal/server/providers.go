@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -692,7 +694,11 @@ func ResolveEffectiveEndpoint(reqProv, reqModel string, snap StoredSettings, sea
 		picked := readyList[seatIdx%len(readyList)]
 		recs := ProviderCatalog[picked].RecommendedModels
 		m := "default"
-		if picked == "custom" {
+		if en := snap.EnabledModels[picked]; len(en) > 0 {
+			m = en[seatIdx%len(en)]
+		} else if ft := snap.FetchedModels[picked]; len(ft) > 0 {
+			m = ft[seatIdx%len(ft)]
+		} else if picked == "custom" && snap.CustomModelHint != "" {
 			m = snap.CustomModelHint
 		} else if len(recs) > 0 {
 			m = recs[seatIdx%len(recs)]
@@ -702,6 +708,277 @@ func ResolveEffectiveEndpoint(reqProv, reqModel string, snap StoredSettings, sea
 		return ep
 	}
 	return ResolvedEndpoint{Provider: "demo", Model: reqModel, RoutedNote: "沙盒推演"}
+}
+
+type DiscoveredModel struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	IsChat  bool   `json:"is_chat"`
+	created int64
+}
+
+var nonChatPatterns = []string{
+	"embedding", "text-embedding", "whisper", "tts-", "dall-e",
+	"moderation", "rerank", "bge-", "audio-", "realtime",
+	"transcribe", "image-", "flux", "sdxl", "stable-diffusion",
+	"sora", "veo", "imagen", "speech", "omni-moderation",
+}
+
+func isChatModel(modelID string) bool {
+	low := strings.ToLower(modelID)
+	for _, pat := range nonChatPatterns {
+		if strings.Contains(low, pat) {
+			return false
+		}
+	}
+	return true
+}
+
+func ollamaTagsURL(baseURL string) string {
+	clean := strings.TrimRight(firstNonEmpty(baseURL, "http://localhost:11434/v1"), "/")
+	clean = strings.TrimSuffix(clean, "/v1")
+	return clean + "/api/tags"
+}
+
+func FetchProviderModels(ctx context.Context, provider, apiKey, baseURL string) map[string]any {
+	meta, ok := ProviderCatalog[provider]
+	if !ok {
+		meta = ProviderCatalog["custom"]
+	}
+
+	if meta.Protocol == "subscription_cli" {
+		models := []DiscoveredModel{{ID: "default", Name: "订阅默认模型 (自动)", IsChat: true}}
+		for _, h := range meta.RecommendedModels {
+			if h != "default" {
+				models = append(models, DiscoveredModel{ID: h, Name: h + " (CLI 指定)", IsChat: true})
+			}
+		}
+		return map[string]any{
+			"ok":      true,
+			"models":  models,
+			"message": "本机订阅默认使用账号当前最佳模型，也可手动添加 CLI 支持的模型 ID。",
+			"source":  "cli_default",
+		}
+	}
+
+	if meta.Protocol == "manual_relay" {
+		models := []DiscoveredModel{}
+		for _, m := range meta.RecommendedModels {
+			models = append(models, DiscoveredModel{ID: m, Name: m, IsChat: true})
+		}
+		return map[string]any{"ok": true, "models": models, "message": "网页/桌面窗口接力选项", "source": "manual_relay"}
+	}
+
+	effURL := strings.TrimRight(firstNonEmpty(baseURL, meta.BaseURL), "/")
+	if effURL == "" {
+		return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": "请先填写有效的 API Base URL"}
+	}
+	if meta.RequiresKey && strings.TrimSpace(apiKey) == "" {
+		return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": "请先填写对应的 API Key 后再获取模型列表"}
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 18 * time.Second}
+
+	var items []DiscoveredModel
+
+	switch {
+	case provider == "ollama":
+		if req, err := http.NewRequestWithContext(cctx, http.MethodGet, ollamaTagsURL(effURL), nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				if resp.StatusCode == 200 {
+					var body struct {
+						Models []struct {
+							Name  string `json:"name"`
+							Model string `json:"model"`
+						} `json:"models"`
+					}
+					if json.NewDecoder(resp.Body).Decode(&body) == nil {
+						for _, m := range body.Models {
+							mid := strings.TrimSpace(firstNonEmpty(m.Name, m.Model))
+							if mid != "" {
+								items = append(items, DiscoveredModel{ID: mid, Name: mid, IsChat: isChatModel(mid)})
+							}
+						}
+					}
+				}
+				resp.Body.Close()
+			}
+		}
+		if len(items) == 0 {
+			req, err := http.NewRequestWithContext(cctx, http.MethodGet, effURL+"/models", nil)
+			if err != nil {
+				return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": "无法连接 Ollama: " + err.Error()}
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": fmt.Sprintf("Ollama 获取失败 HTTP %d", resp.StatusCode)}
+			}
+			var body struct {
+				Data []struct {
+					ID      string `json:"id"`
+					Created int64  `json:"created"`
+				} `json:"data"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			for _, m := range body.Data {
+				mid := strings.TrimSpace(m.ID)
+				if mid != "" {
+					items = append(items, DiscoveredModel{ID: mid, Name: mid, IsChat: isChatModel(mid), created: m.Created})
+				}
+			}
+		}
+
+	case meta.Protocol == "anthropic":
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, effURL+"/models?limit=100", nil)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		resp, err := client.Do(req)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			eb, _ := io.ReadAll(io.LimitReader(resp.Body, 240))
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+		}
+		var body struct {
+			Data []struct {
+				ID          string `json:"id"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		for _, m := range body.Data {
+			mid := strings.TrimSpace(m.ID)
+			if mid != "" {
+				items = append(items, DiscoveredModel{ID: mid, Name: firstNonEmpty(strings.TrimSpace(m.DisplayName), mid), IsChat: isChatModel(mid)})
+			}
+		}
+
+	case provider == "gemini" && strings.Contains(effURL, "generativelanguage.googleapis.com"):
+		gemURL := "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + url.QueryEscape(apiKey)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, gemURL, nil)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			eb, _ := io.ReadAll(io.LimitReader(resp.Body, 240))
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+		}
+		var body struct {
+			Models []struct {
+				Name                       string   `json:"name"`
+				DisplayName                string   `json:"displayName"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		for _, m := range body.Models {
+			mid := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+			if mid == "" {
+				continue
+			}
+			supportsGen := false
+			for _, meth := range m.SupportedGenerationMethods {
+				if meth == "generateContent" {
+					supportsGen = true
+					break
+				}
+			}
+			items = append(items, DiscoveredModel{
+				ID:     mid,
+				Name:   firstNonEmpty(strings.TrimSpace(m.DisplayName), mid),
+				IsChat: supportsGen && isChatModel(mid),
+			})
+		}
+
+	default:
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, effURL+"/models", nil)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		if provider == "openrouter" {
+			req.Header.Set("HTTP-Referer", "https://agora-council.local")
+			req.Header.Set("X-Title", "Agora Council")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": err.Error()}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			eb, _ := io.ReadAll(io.LimitReader(resp.Body, 240))
+			return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(eb))}
+		}
+		var body struct {
+			Data []struct {
+				ID      string `json:"id"`
+				Name    string `json:"name"`
+				Created int64  `json:"created"`
+			} `json:"data"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		for _, m := range body.Data {
+			mid := strings.TrimPrefix(strings.TrimSpace(m.ID), "models/")
+			if mid == "" {
+				continue
+			}
+			items = append(items, DiscoveredModel{
+				ID:      mid,
+				Name:    firstNonEmpty(strings.TrimSpace(m.Name), mid),
+				IsChat:  isChatModel(mid),
+				created: m.Created,
+			})
+		}
+	}
+
+	seen := map[string]bool{}
+	dedup := make([]DiscoveredModel, 0, len(items))
+	for _, it := range items {
+		if !seen[it.ID] {
+			seen[it.ID] = true
+			dedup = append(dedup, it)
+		}
+	}
+	sort.SliceStable(dedup, func(i, j int) bool {
+		if dedup[i].IsChat != dedup[j].IsChat {
+			return dedup[i].IsChat
+		}
+		if dedup[i].created != dedup[j].created {
+			return dedup[i].created > dedup[j].created
+		}
+		return strings.ToLower(dedup[i].ID) < strings.ToLower(dedup[j].ID)
+	})
+
+	chatCnt := 0
+	for _, it := range dedup {
+		if it.IsChat {
+			chatCnt++
+		}
+	}
+	return map[string]any{
+		"ok":      true,
+		"models":  dedup,
+		"message": fmt.Sprintf("已拉取 %d 个模型（其中 %d 个对话模型）", len(dedup), chatCnt),
+		"source":  "live_api",
+	}
 }
 
 type LLMResult struct {

@@ -171,12 +171,17 @@ def resolve_effective_endpoint(
     ready_candidates = [pid for pid in PROVIDER_CATALOG if _is_ready(pid)]
     if ready_candidates:
         picked_pid = ready_candidates[seat_index % len(ready_candidates)]
+        enabled_list = (raw_settings.get("enabled_models") or {}).get(picked_pid) or []
+        fetched_list = (raw_settings.get("fetched_models") or {}).get(picked_pid) or []
         rec = PROVIDER_CATALOG[picked_pid].get("recommended_models") or ["default"]
-        picked_model = (
-            raw_settings.get("custom_model_hint", "gpt-4o")
-            if picked_pid == "custom"
-            else rec[seat_index % len(rec)]
-        )
+        if enabled_list:
+            picked_model = enabled_list[seat_index % len(enabled_list)]
+        elif fetched_list:
+            picked_model = fetched_list[seat_index % len(fetched_list)]
+        elif picked_pid == "custom" and raw_settings.get("custom_model_hint"):
+            picked_model = raw_settings["custom_model_hint"]
+        else:
+            picked_model = rec[seat_index % len(rec)]
         m, url, key = _endpoint_for(picked_pid, picked_model)
         return (picked_pid, m, url, key, f"自动路由至 {PROVIDER_CATALOG[picked_pid]['name']}")
 
@@ -446,6 +451,173 @@ async def _stream_anthropic(
     )
 
 
+_NON_CHAT_PATTERNS = (
+    "embedding",
+    "text-embedding",
+    "whisper",
+    "tts-",
+    "dall-e",
+    "moderation",
+    "rerank",
+    "bge-",
+    "audio-",
+    "realtime",
+    "transcribe",
+    "image-",
+    "flux",
+    "sdxl",
+    "stable-diffusion",
+    "sora",
+    "veo",
+    "imagen",
+    "speech",
+    "omni-moderation",
+)
+
+
+def _is_chat_model(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return not any(pat in low for pat in _NON_CHAT_PATTERNS)
+
+
+def _ollama_tags_url(base_url: str) -> str:
+    clean = (base_url or "http://localhost:11434/v1").rstrip("/")
+    if clean.endswith("/v1"):
+        clean = clean[:-3]
+    return f"{clean}/api/tags"
+
+
+async def fetch_provider_models(
+    provider: str,
+    api_key: str = "",
+    base_url: str = "",
+) -> Dict[str, Any]:
+    """Fetch live model catalog from the provider's /models (or Ollama /api/tags) endpoint."""
+    meta = PROVIDER_CATALOG.get(provider, PROVIDER_CATALOG["custom"])
+    protocol = meta.get("protocol", "openai")
+
+    if protocol == "subscription_cli":
+        hints = [m for m in (meta.get("recommended_models") or []) if m != "default"]
+        models = [{"id": "default", "name": "订阅默认模型 (自动)", "is_chat": True}]
+        models.extend({"id": h, "name": f"{h} (CLI 指定)", "is_chat": True} for h in hints)
+        return {
+            "ok": True,
+            "models": models,
+            "message": "本机订阅默认使用账号当前最佳模型，也可手动添加 CLI 支持的模型 ID。",
+            "source": "cli_default",
+        }
+
+    if protocol == "manual_relay":
+        models = [
+            {"id": m, "name": m, "is_chat": True}
+            for m in (meta.get("recommended_models") or ["ChatGPT 窗口", "Claude 窗口", "Antigravity 窗口"])
+        ]
+        return {"ok": True, "models": models, "message": "网页/桌面窗口接力选项", "source": "manual_relay"}
+
+    eff_url = (base_url or meta.get("base_url") or "").rstrip("/")
+    if not eff_url:
+        return {"ok": False, "models": [], "message": "请先填写有效的 API Base URL"}
+    if meta.get("requires_key") and not api_key:
+        return {"ok": False, "models": [], "message": "请先填写对应的 API Key 后再获取模型列表"}
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=10.0)) as client:
+            raw_items: List[Dict[str, Any]] = []
+
+            if provider == "ollama":
+                tags_url = _ollama_tags_url(eff_url)
+                try:
+                    r_tags = await client.get(tags_url)
+                    if r_tags.status_code == 200:
+                        for item in (r_tags.json().get("models") or []):
+                            mid = str(item.get("name") or item.get("model") or "").strip()
+                            if mid:
+                                raw_items.append({"id": mid, "name": mid, "is_chat": _is_chat_model(mid), "created": 0})
+                except Exception:
+                    pass
+                if not raw_items:
+                    r_v1 = await client.get(f"{eff_url}/models")
+                    if r_v1.status_code >= 400:
+                        return {"ok": False, "models": [], "message": f"Ollama 获取失败 HTTP {r_v1.status_code}"}
+                    for item in (r_v1.json().get("data") or []):
+                        mid = str(item.get("id") or "").strip()
+                        if mid:
+                            raw_items.append({"id": mid, "name": mid, "is_chat": _is_chat_model(mid), "created": int(item.get("created") or 0)})
+
+            elif protocol == "anthropic":
+                headers = {
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                }
+                resp = await client.get(f"{eff_url}/models?limit=100", headers=headers)
+                if resp.status_code >= 400:
+                    return {"ok": False, "models": [], "message": f"HTTP {resp.status_code}: {resp.text[:240]}"}
+                for item in (resp.json().get("data") or []):
+                    mid = str(item.get("id") or "").strip()
+                    if mid:
+                        disp = str(item.get("display_name") or mid).strip()
+                        raw_items.append({"id": mid, "name": disp, "is_chat": _is_chat_model(mid), "created": 0})
+
+            elif provider == "gemini" and "generativelanguage.googleapis.com" in eff_url:
+                resp = await client.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    params={"key": api_key, "pageSize": 200},
+                )
+                if resp.status_code >= 400:
+                    return {"ok": False, "models": [], "message": f"HTTP {resp.status_code}: {resp.text[:240]}"}
+                for item in (resp.json().get("models") or []):
+                    raw_name = str(item.get("name") or "").strip()
+                    mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                    if not mid:
+                        continue
+                    methods = item.get("supportedGenerationMethods") or []
+                    is_chat = ("generateContent" in methods) and _is_chat_model(mid)
+                    disp = str(item.get("displayName") or mid).strip()
+                    raw_items.append({"id": mid, "name": disp, "is_chat": is_chat, "created": 0})
+
+            else:
+                headers = {}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                if provider == "openrouter":
+                    headers["HTTP-Referer"] = "https://agora-council.local"
+                    headers["X-Title"] = "Agora Council"
+                resp = await client.get(f"{eff_url}/models", headers=headers)
+                if resp.status_code >= 400:
+                    return {"ok": False, "models": [], "message": f"HTTP {resp.status_code}: {resp.text[:240]}"}
+                body = resp.json()
+                data_list = body.get("data") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+                for item in (data_list or []):
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if mid.startswith("models/"):
+                        mid = mid[7:]
+                    if not mid:
+                        continue
+                    disp = str(item.get("name") or mid).strip()
+                    created = int(item.get("created") or 0) if str(item.get("created") or "").isdigit() else 0
+                    raw_items.append({"id": mid, "name": disp, "is_chat": _is_chat_model(mid), "created": created})
+
+            seen: set[str] = set()
+            deduped: List[Dict[str, Any]] = []
+            for m in raw_items:
+                if m["id"] not in seen:
+                    seen.add(m["id"])
+                    deduped.append(m)
+            deduped.sort(key=lambda x: (0 if x["is_chat"] else 1, -x["created"], x["id"].lower()))
+            clean_out = [{"id": m["id"], "name": m["name"], "is_chat": m["is_chat"]} for m in deduped]
+            chat_cnt = sum(1 for m in clean_out if m["is_chat"])
+            return {
+                "ok": True,
+                "models": clean_out,
+                "message": f"已拉取 {len(clean_out)} 个模型（其中 {chat_cnt} 个对话模型）",
+                "source": "live_api",
+            }
+    except Exception as exc:
+        return {"ok": False, "models": [], "message": f"获取模型列表失败：{type(exc).__name__}: {exc}"}
+
+
 async def test_provider_connection(
     provider: str,
     api_key: str,
@@ -455,11 +627,19 @@ async def test_provider_connection(
     """Quick live ping test for Settings UI."""
     meta = PROVIDER_CATALOG.get(provider, PROVIDER_CATALOG["openai"])
     eff_url = (base_url or meta.get("base_url") or "").rstrip("/")
-    eff_model = model or (meta.get("recommended_models") or ["gpt-4o"])[0]
     if not eff_url:
         return {"ok": False, "message": "未提供有效 API Base URL"}
     if meta.get("requires_key") and not api_key:
         return {"ok": False, "message": "请先输入对应的 API Key"}
+
+    eff_model = (model or "").strip()
+    if not eff_model:
+        discovered = await fetch_provider_models(provider=provider, api_key=api_key, base_url=eff_url)
+        if discovered.get("ok") and discovered.get("models"):
+            chat_models = [m["id"] for m in discovered["models"] if m.get("is_chat")]
+            eff_model = (chat_models or [discovered["models"][0]["id"]])[0]
+        else:
+            eff_model = (meta.get("recommended_models") or ["gpt-4o"])[0]
 
     res = await stream_llm_completion(
         provider=provider,

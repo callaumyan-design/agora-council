@@ -126,10 +126,12 @@ class FinalVoteRecord(BaseModel):
 
 
 class ProviderKeyUpdate(BaseModel):
-    """Update API credentials, subscription CLI paths, and custom endpoints."""
+    """Update API credentials, subscription CLI paths, enabled models, and custom endpoints."""
 
     keys: Dict[str, str] = Field(default_factory=dict, description="Provider ID -> API key (empty string clears)")
     cli_paths: Optional[Dict[str, str]] = Field(default=None, description="Custom executable paths for chatgpt_sub, claude_sub, antigravity_sub")
+    enabled_models: Optional[Dict[str, List[str]]] = Field(default=None, description="Provider ID -> list of user-activated model IDs")
+    fetched_models: Optional[Dict[str, List[str]]] = Field(default=None, description="Provider ID -> cached list of discovered model IDs")
     custom_base_url: Optional[str] = None
     custom_model_hint: Optional[str] = None
     ollama_base_url: Optional[str] = None
@@ -146,6 +148,14 @@ class ProviderTestRequest(BaseModel):
     provider: str
     api_key: Optional[str] = None
     model: Optional[str] = None
+    base_url: Optional[str] = None
+
+
+class ProviderModelsRequest(BaseModel):
+    """Fetch live model catalog from a provider's API or local Ollama endpoint."""
+
+    provider: str
+    api_key: Optional[str] = None
     base_url: Optional[str] = None
 
 

@@ -14,18 +14,20 @@ import (
 )
 
 type StoredSettings struct {
-	Keys                  map[string]string `json:"keys"`
-	DisconnectedProviders map[string]bool   `json:"disconnected_providers"`
-	CLIPaths              map[string]string `json:"cli_paths"`
-	CustomBaseURL         string            `json:"custom_base_url"`
-	CustomModelHint       string            `json:"custom_model_hint"`
-	OllamaBaseURL         string            `json:"ollama_base_url"`
-	OllamaEnabled         bool              `json:"ollama_enabled"`
-	ForceDemoMode         bool              `json:"force_demo_mode"`
-	DefaultSeats          []SeatConfig      `json:"default_seats"`
-	ArbiterProvider       string            `json:"arbiter_provider"`
-	ArbiterModel          string            `json:"arbiter_model"`
-	BridgeToken           string            `json:"bridge_token"`
+	Keys                  map[string]string   `json:"keys"`
+	DisconnectedProviders map[string]bool     `json:"disconnected_providers"`
+	CLIPaths              map[string]string   `json:"cli_paths"`
+	EnabledModels         map[string][]string `json:"enabled_models"`
+	FetchedModels         map[string][]string `json:"fetched_models"`
+	CustomBaseURL         string              `json:"custom_base_url"`
+	CustomModelHint       string              `json:"custom_model_hint"`
+	OllamaBaseURL         string              `json:"ollama_base_url"`
+	OllamaEnabled         bool                `json:"ollama_enabled"`
+	ForceDemoMode         bool                `json:"force_demo_mode"`
+	DefaultSeats          []SeatConfig        `json:"default_seats"`
+	ArbiterProvider       string              `json:"arbiter_provider"`
+	ArbiterModel          string              `json:"arbiter_model"`
+	BridgeToken           string              `json:"bridge_token"`
 }
 
 type Storage struct {
@@ -78,8 +80,10 @@ func NewStorage(dataDir string) (*Storage, error) {
 			Keys:                  map[string]string{},
 			DisconnectedProviders: map[string]bool{},
 			CLIPaths:              map[string]string{},
+			EnabledModels:         map[string][]string{},
+			FetchedModels:         map[string][]string{},
 			CustomBaseURL:         os.Getenv("CUSTOM_OPENAI_BASE_URL"),
-			CustomModelHint:       "gpt-4o",
+			CustomModelHint:       "",
 			OllamaBaseURL:         firstNonEmpty(os.Getenv("OLLAMA_BASE_URL"), "http://localhost:11434/v1"),
 			DefaultSeats:          DefaultSeats(),
 			ArbiterProvider:       "auto",
@@ -117,6 +121,12 @@ func (s *Storage) loadSettingsFromDisk() {
 	}
 	if loaded.CLIPaths == nil {
 		loaded.CLIPaths = map[string]string{}
+	}
+	if loaded.EnabledModels == nil {
+		loaded.EnabledModels = map[string][]string{}
+	}
+	if loaded.FetchedModels == nil {
+		loaded.FetchedModels = map[string][]string{}
 	}
 	if len(loaded.DefaultSeats) < 2 {
 		loaded.DefaultSeats = DefaultSeats()
@@ -165,12 +175,26 @@ func (s *Storage) EffectiveSettingsSnapshot() StoredSettings {
 	for k, v := range s.settings.CLIPaths {
 		cliPaths[k] = v
 	}
+	enabledModels := map[string][]string{}
+	for k, list := range s.settings.EnabledModels {
+		dup := make([]string, len(list))
+		copy(dup, list)
+		enabledModels[k] = dup
+	}
+	fetchedModels := map[string][]string{}
+	for k, list := range s.settings.FetchedModels {
+		dup := make([]string, len(list))
+		copy(dup, list)
+		fetchedModels[k] = dup
+	}
 	seats := make([]SeatConfig, len(s.settings.DefaultSeats))
 	copy(seats, s.settings.DefaultSeats)
 
 	cp := s.settings
 	cp.Keys = effKeys
 	cp.CLIPaths = cliPaths
+	cp.EnabledModels = enabledModels
+	cp.FetchedModels = fetchedModels
 	cp.DefaultSeats = seats
 	return cp
 }
@@ -221,6 +245,14 @@ func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
 			anyLive = true
 		}
 
+		enList := snap.EnabledModels[pid]
+		if enList == nil {
+			enList = []string{}
+		}
+		ftList := snap.FetchedModels[pid]
+		if ftList == nil {
+			ftList = []string{}
+		}
 		provStatus[pid] = map[string]any{
 			"configured":         configured,
 			"masked_key":         masked,
@@ -228,6 +260,8 @@ func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
 			"name":               meta.Name,
 			"badge":              meta.Badge,
 			"recommended_models": meta.RecommendedModels,
+			"enabled_models":     enList,
+			"fetched_models":     ftList,
 		}
 	}
 
@@ -244,6 +278,8 @@ func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
 		"effective_live_mode": (anyLive || usesManual) && !snap.ForceDemoMode,
 		"force_demo_mode":     snap.ForceDemoMode,
 		"cli_paths":           snap.CLIPaths,
+		"enabled_models":      snap.EnabledModels,
+		"fetched_models":      snap.FetchedModels,
 		"custom_base_url":     snap.CustomBaseURL,
 		"custom_model_hint":   snap.CustomModelHint,
 		"ollama_base_url":     snap.OllamaBaseURL,
@@ -284,6 +320,28 @@ func (s *Storage) UpdateSettings(payload map[string]any, bridge *BridgeHub) map[
 			}
 		}
 	}
+	mergeModelListMap := func(field string, dst map[string][]string) {
+		if mMap, ok := payload[field].(map[string]any); ok {
+			for pid, rawList := range mMap {
+				arr, ok := rawList.([]any)
+				if !ok {
+					continue
+				}
+				seen := map[string]bool{}
+				clean := []string{}
+				for _, item := range arr {
+					mid := strings.TrimSpace(asString(item))
+					if mid != "" && !seen[mid] {
+						seen[mid] = true
+						clean = append(clean, mid)
+					}
+				}
+				dst[pid] = clean
+			}
+		}
+	}
+	mergeModelListMap("enabled_models", s.settings.EnabledModels)
+	mergeModelListMap("fetched_models", s.settings.FetchedModels)
 	if v, ok := payload["custom_base_url"].(string); ok {
 		s.settings.CustomBaseURL = strings.TrimSpace(v)
 	}

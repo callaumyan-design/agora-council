@@ -28,6 +28,7 @@ from .models import (
     DeliberationRequest,
     FollowUpRequest,
     ProviderKeyUpdate,
+    ProviderModelsRequest,
     ProviderTestRequest,
     RelaySubmitRequest,
     SubscriptionTestRequest,
@@ -37,7 +38,7 @@ from .presets import (
     COUNCIL_LINEUP_TEMPLATES,
     PROVIDER_CATALOG,
 )
-from .providers import test_provider_connection
+from .providers import fetch_provider_models, test_provider_connection
 from .storage import AgoraStorage, export_session_markdown
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -393,6 +394,26 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
 
     # --- Cloud/Local HTTP API Test & Session Endpoints ---
 
+    @app.post("/api/providers/models")
+    async def list_provider_models(req: ProviderModelsRequest) -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        eff_key = (req.api_key or "").strip() or raw["keys"].get(req.provider, "")
+        eff_url = (req.base_url or "").strip()
+        if not eff_url:
+            if req.provider == "ollama":
+                eff_url = raw.get("ollama_base_url", "")
+            elif req.provider == "custom":
+                eff_url = raw.get("custom_base_url", "")
+        result = await fetch_provider_models(
+            provider=req.provider,
+            api_key=eff_key,
+            base_url=eff_url,
+        )
+        if result.get("ok") and result.get("models"):
+            cached_ids = [m["id"] for m in result["models"]][:400]
+            storage.update_settings({"fetched_models": {req.provider: cached_ids}}, bridge_hub=bridge_hub)
+        return result
+
     @app.post("/api/providers/test")
     async def test_provider(req: ProviderTestRequest) -> Dict[str, Any]:
         if req.provider in ("chatgpt_sub", "claude_sub", "antigravity_sub"):
@@ -410,10 +431,15 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 eff_url = raw.get("ollama_base_url")
             elif req.provider == "custom":
                 eff_url = raw.get("custom_base_url")
+        eff_model = req.model
+        if not eff_model:
+            en = (raw.get("enabled_models") or {}).get(req.provider) or []
+            if en:
+                eff_model = en[0]
         return await test_provider_connection(
             provider=req.provider,
             api_key=eff_key,
-            model=req.model,
+            model=eff_model,
             base_url=eff_url,
         )
 

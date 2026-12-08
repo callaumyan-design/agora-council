@@ -139,11 +139,13 @@ class AgoraStorage:
         return {
             "keys": self.get_raw_keys(),
             "cli_paths": self._get_kv("cli_paths", {}) or {},
+            "enabled_models": self._get_kv("enabled_models", {}) or {},
+            "fetched_models": self._get_kv("fetched_models", {}) or {},
             "custom_base_url": self._get_kv(
                 "custom_base_url",
                 os.environ.get("CUSTOM_OPENAI_BASE_URL", ""),
             ),
-            "custom_model_hint": self._get_kv("custom_model_hint", "gpt-4o"),
+            "custom_model_hint": self._get_kv("custom_model_hint", ""),
             "ollama_base_url": self._get_kv(
                 "ollama_base_url",
                 os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
@@ -202,6 +204,8 @@ class AgoraStorage:
                 "name": meta["name"],
                 "badge": meta["badge"],
                 "recommended_models": meta["recommended_models"],
+                "enabled_models": raw["enabled_models"].get(pid, []),
+                "fetched_models": raw["fetched_models"].get(pid, []),
             }
 
         # Check if default seats use manual_relay
@@ -215,6 +219,8 @@ class AgoraStorage:
             "effective_live_mode": bool((any_live_provider or uses_manual_relay) and not raw["force_demo_mode"]),
             "force_demo_mode": raw["force_demo_mode"],
             "cli_paths": cli_paths,
+            "enabled_models": raw["enabled_models"],
+            "fetched_models": raw["fetched_models"],
             "custom_base_url": raw["custom_base_url"],
             "custom_model_hint": raw["custom_model_hint"],
             "ollama_base_url": raw["ollama_base_url"],
@@ -253,6 +259,22 @@ class AgoraStorage:
                 else:
                     cur_paths[sid] = c_path
             self._set_kv("cli_paths", cur_paths)
+
+        for map_key in ("enabled_models", "fetched_models"):
+            if map_key in update and isinstance(update[map_key], dict):
+                cur_map: Dict[str, List[str]] = self._get_kv(map_key, {}) or {}
+                for pid, mlist in update[map_key].items():
+                    if not isinstance(mlist, list):
+                        continue
+                    dedup: List[str] = []
+                    seen: set[str] = set()
+                    for item in mlist:
+                        mid = str(item or "").strip()
+                        if mid and mid not in seen:
+                            seen.add(mid)
+                            dedup.append(mid)
+                    cur_map[pid] = dedup
+                self._set_kv(map_key, cur_map)
 
         for field in (
             "custom_base_url",

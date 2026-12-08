@@ -1,6 +1,8 @@
 """End-to-end FastAPI endpoint tests covering masked credentials, SSE deliberation, follow-ups, and exports."""
 
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 from fastapi.testclient import TestClient
 
 from agora.main import create_app
@@ -14,7 +16,7 @@ def test_api_end_to_end(tmp_path):
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["status"] == "ok"
-    assert r_health.json()["version"] == "2.2.0"
+    assert r_health.json()["version"] == "2.3.0"
     assert r_health.json()["desktop_app"] is False
 
     r_cat = client.get("/api/catalog")
@@ -75,3 +77,64 @@ def test_api_end_to_end(tmp_path):
 
     r_del = client.delete(f"/api/sessions/{sid}")
     assert r_del.status_code == 200
+
+
+def test_live_provider_model_discovery_and_activation(tmp_path):
+    class _MockModelsHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.endswith("/models"):
+                payload = json.dumps(
+                    {
+                        "data": [
+                            {"id": "gpt-5.2", "created": 1760000000},
+                            {"id": "text-embedding-3-large", "created": 1750000000},
+                            {"id": "claude-sonnet-4-6", "created": 1770000000},
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockModelsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        app = create_app(db_path=tmp_path / "models_api.db")
+        client = TestClient(app)
+
+        r_fetch = client.post(
+            "/api/providers/models",
+            json={"provider": "custom", "base_url": f"http://127.0.0.1:{port}/v1"},
+        )
+        assert r_fetch.status_code == 200
+        body = r_fetch.json()
+        assert body["ok"] is True
+        by_id = {m["id"]: m for m in body["models"]}
+        assert "gpt-5.2" in by_id and by_id["gpt-5.2"]["is_chat"] is True
+        assert "claude-sonnet-4-6" in by_id and by_id["claude-sonnet-4-6"]["is_chat"] is True
+        assert "text-embedding-3-large" in by_id and by_id["text-embedding-3-large"]["is_chat"] is False
+
+        # Verify fetched_models cached and enabled_models activation persists
+        r_put = client.put(
+            "/api/settings",
+            json={
+                "custom_base_url": f"http://127.0.0.1:{port}/v1",
+                "enabled_models": {"custom": ["gpt-5.2", "claude-sonnet-4-6"]},
+            },
+        )
+        assert r_put.status_code == 200
+        settings = r_put.json()
+        assert settings["enabled_models"]["custom"] == ["gpt-5.2", "claude-sonnet-4-6"]
+        assert "gpt-5.2" in settings["fetched_models"]["custom"]
+    finally:
+        server.shutdown()

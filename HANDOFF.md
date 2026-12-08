@@ -1,6 +1,6 @@
 # 枢机 · Agora Council — 项目交接文档 (HANDOFF)
 
-> 版本：v2.2.0 ｜ 协议：MIT ｜ 更新日期：2026-12-08
+> 版本：v2.3.0 ｜ 协议：MIT ｜ 更新日期：2026-12-08
 
 本文档面向接手维护/二次开发的工程师，帮助你 30 分钟内理解架构、跑通构建、找到关键代码。终端用户使用说明请看 [README.md](README.md)。
 
@@ -77,7 +77,7 @@ bash build_mac.sh   # → dist/AgoraCouncil-macOS.zip（通用 .app）, dist/ago
 发布新版本（推荐走 CI）：
 ```bash
 # 同步修改版本号：pyproject.toml、agora/__init__.py、internal/server/types.go、build_mac.sh
-git tag -a v2.2.0 -m "v2.2.0" && git push origin v2.2.0
+git tag -a v2.3.0 -m "v2.3.0" && git push origin v2.3.0
 ```
 GitHub Actions 会自动测试、编译并把安装包挂到对应 Release。
 
@@ -85,7 +85,7 @@ GitHub Actions 会自动测试、编译并把安装包挂到对应 Release。
 
 - **未签名**：Windows 首次运行会出现 SmartScreen（「更多信息 → 仍要运行」）；macOS 需用压缩包内「首次打开一键解除Mac拦截并启动.command」或右键打开。如需正式分发，建议接入 Windows 代码签名与 Apple Developer ID 公证。
 - **订阅 CLI 依赖**：本机订阅模式需要用户自行安装并登录 `codex` / `claude` / `agy`(或 `gemini`) CLI；官方 CLI 参数变更时需更新 `agora/local_cli.py` 与 `internal/server/providers.go`。
-- **模型 ID 时效性**：`providers.py` / `providers.go` / `static/js/presets_data.js` 中的默认模型名需随各厂商更新定期维护。
+- **模型列表动态拉取与激活**：设置页通过 `POST /api/providers/models` 实时拉取各服务商模型列表，用户勾选后写入 `enabled_models`；主界面只外显当前有效且已激活的模型，不再依赖硬编码模型名。
 - **安全**：本地 CLI 在只读临时目录中运行，并剥离多余的 `*_API_KEY` 环境变量，避免误计费或误操作；新增供应商时请保持这一约束。
 
 ## 7. 后续可选路线

@@ -50,6 +50,7 @@ func NewAppServerWithOptions(storage *Storage, staticRoot fs.FS, bridgeScript st
 	mux.HandleFunc("/api/system/pick-file", srv.handlePickFile)
 	mux.HandleFunc("/api/subscription/status", srv.handleSubscriptionStatus)
 	mux.HandleFunc("/api/subscription/test", srv.handleSubscriptionTest)
+	mux.HandleFunc("/api/providers/models", srv.handleProviderModels)
 	mux.HandleFunc("/api/providers/test", srv.handleProviderTest)
 	mux.HandleFunc("/api/bridge/script", srv.handleBridgeScript)
 	mux.HandleFunc("/api/bridge/heartbeat", srv.handleBridgeHeartbeat)
@@ -283,6 +284,43 @@ func (a *AppServer) handleSubscriptionTest(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (a *AppServer) handleProviderModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Provider string `json:"provider"`
+		APIKey   string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	snap := a.Storage.EffectiveSettingsSnapshot()
+	effKey := firstNonEmpty(body.APIKey, snap.Keys[body.Provider])
+	effURL := strings.TrimSpace(body.BaseURL)
+	if effURL == "" {
+		if body.Provider == "ollama" {
+			effURL = snap.OllamaBaseURL
+		} else if body.Provider == "custom" {
+			effURL = snap.CustomBaseURL
+		}
+	}
+	res := FetchProviderModels(r.Context(), body.Provider, effKey, effURL)
+	if ok, _ := res["ok"].(bool); ok {
+		if mods, ok := res["models"].([]DiscoveredModel); ok && len(mods) > 0 {
+			limit := min(len(mods), 400)
+			ids := make([]any, 0, limit)
+			for i := 0; i < limit; i++ {
+				ids = append(ids, mods[i].ID)
+			}
+			a.Storage.UpdateSettings(map[string]any{
+				"fetched_models": map[string]any{body.Provider: ids},
+			}, a.Bridge)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (a *AppServer) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Provider string `json:"provider"`
@@ -315,7 +353,30 @@ func (a *AppServer) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	} else if body.Provider == "custom" && body.BaseURL == "" {
 		effURL = strings.TrimRight(snap.CustomBaseURL, "/")
 	}
-	effModel := body.Model
+	effModel := strings.TrimSpace(body.Model)
+	if effModel == "" {
+		if en := snap.EnabledModels[body.Provider]; len(en) > 0 {
+			effModel = en[0]
+		} else if ft := snap.FetchedModels[body.Provider]; len(ft) > 0 {
+			effModel = ft[0]
+		}
+	}
+	if effModel == "" {
+		disc := FetchProviderModels(r.Context(), body.Provider, effKey, effURL)
+		if ok, _ := disc["ok"].(bool); ok {
+			if mods, ok := disc["models"].([]DiscoveredModel); ok && len(mods) > 0 {
+				for _, m := range mods {
+					if m.IsChat {
+						effModel = m.ID
+						break
+					}
+				}
+				if effModel == "" {
+					effModel = mods[0].ID
+				}
+			}
+		}
+	}
 	if effModel == "" && len(meta.RecommendedModels) > 0 {
 		effModel = meta.RecommendedModels[0]
 	}

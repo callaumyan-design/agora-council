@@ -77,8 +77,8 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	var healthObj map[string]any
 	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
 	resHealth.Body.Close()
-	if healthObj["version"] != "2.2.0" {
-		t.Fatalf("expected version 2.2.0, got %v", healthObj["version"])
+	if healthObj["version"] != "2.3.0" {
+		t.Fatalf("expected version 2.3.0, got %v", healthObj["version"])
 	}
 	if _, ok := healthObj["desktop_app"]; !ok {
 		t.Fatalf("health response missing desktop_app field")
@@ -144,5 +144,57 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	resMD.Body.Close()
 	if !strings.Contains(string(mdBytes), "枢机决策白皮书") {
 		t.Fatalf("markdown export missing header")
+	}
+
+	// 5. Verify live /api/providers/models discovery & enabled_models activation
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.2","created":1760000000},{"id":"text-embedding-3-large","created":1750000000},{"id":"claude-sonnet-4-6","created":1770000000}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockAPI.Close()
+
+	fetchBody, _ := json.Marshal(map[string]any{
+		"provider": "custom",
+		"base_url": mockAPI.URL + "/v1",
+	})
+	resMod, err := http.Post(ts.URL+"/api/providers/models", "application/json", bytes.NewReader(fetchBody))
+	if err != nil || resMod.StatusCode != 200 {
+		t.Fatalf("POST /api/providers/models failed: %v", err)
+	}
+	var modObj struct {
+		OK     bool                     `json:"ok"`
+		Models []server.DiscoveredModel `json:"models"`
+	}
+	_ = json.NewDecoder(resMod.Body).Decode(&modObj)
+	resMod.Body.Close()
+	if !modObj.OK || len(modObj.Models) != 3 {
+		t.Fatalf("expected 3 discovered models, got ok=%v count=%d", modObj.OK, len(modObj.Models))
+	}
+	for _, m := range modObj.Models {
+		if m.ID == "text-embedding-3-large" && m.IsChat {
+			t.Fatalf("expected embedding model to have is_chat=false")
+		}
+	}
+
+	enBody, _ := json.Marshal(map[string]any{
+		"custom_base_url": mockAPI.URL + "/v1",
+		"enabled_models":  map[string][]string{"custom": {"gpt-5.2", "claude-sonnet-4-6"}},
+	})
+	reqEn, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", bytes.NewReader(enBody))
+	resEn, err := http.DefaultClient.Do(reqEn)
+	if err != nil || resEn.StatusCode != 200 {
+		t.Fatalf("PUT enabled_models failed: %v", err)
+	}
+	var enResp map[string]any
+	_ = json.NewDecoder(resEn.Body).Decode(&enResp)
+	resEn.Body.Close()
+	enMap, _ := enResp["enabled_models"].(map[string]any)
+	customEn, _ := enMap["custom"].([]any)
+	if len(customEn) != 2 {
+		t.Fatalf("expected 2 enabled custom models, got %v", customEn)
 	}
 }
