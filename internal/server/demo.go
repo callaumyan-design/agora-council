@@ -10,25 +10,25 @@ import (
 )
 
 var (
-	abSplitRe      = regexp.MustCompile(`(.+?)(?:还是|或者|\s+vs\.?\s+|\s+VS\s+)(.+)`)
-	clauseSplitRe  = regexp.MustCompile(`[，,：:；;]`)
-	optAPrefixRe   = regexp.MustCompile(`^(是否应该|是否应|是否|应该优先|应优先|应该|应|优先|选择|采用|继续|整体|是)`)
-	optBPrefixRe   = regexp.MustCompile(`^(应该|应|优先|选择|采用|整体|继续)`)
-	optBSuffixRe   = regexp.MustCompile(`(呢|吗|更优|更好|合适|该如何抉择).*$`)
+	abSplitRe     = regexp.MustCompile(`(.+?)(?:还是|或者|\s+vs\.?\s+|\s+VS\s+)(.+)`)
+	clauseSplitRe = regexp.MustCompile(`[，,：:；;]`)
+	optAPrefixRe  = regexp.MustCompile(`^(是否应该|是否应|是否|应该优先|应优先|应该|应|优先|选择|采用|继续|整体|是)`)
+	optBPrefixRe  = regexp.MustCompile(`^(应该|应|优先|选择|采用|整体|继续)`)
+	optBSuffixRe  = regexp.MustCompile(`(呢|吗|更优|更好|合适|该如何抉择).*$`)
 )
 
 func ExtractTopicAndOptions(question, contextStr string) (topic, optA, optB, domain string) {
 	firstLine := strings.Split(strings.TrimSpace(question), "\n")[0]
 	cleanQ := strings.TrimRight(firstLine, "？?。!！ ")
 
-	domain = "strategic"
+	domain = "general"
 	combined := strings.ToLower(question + " " + contextStr)
 	switch {
-	case containsAny(combined, "架构", "数据库", "微服务", "单体", "rust", "go", "postgres", "技术", "重构", "云", "模型", "saas", "api", "部署"):
+	case containsAny(combined, "架构", "数据库", "微服务", "单体", "rust", "go", "postgres", "技术", "重构", "云", "模型", "saas", "api", "部署", "代码"):
 		domain = "tech"
-	case containsAny(combined, "offer", "跳槽", "创业", "大厂", "职业", "合伙", "转行", "读博", "定居"):
+	case containsAny(combined, "offer", "跳槽", "职业", "转行", "读博", "博士", "硕士", "毕业", "工作", "留学", "考研", "定居", "买房", "生活"):
 		domain = "career"
-	case containsAny(combined, "投资", "并购", "融资", "预算", "定价", "出海", "商业", "扩张", "现金流", "to b", "tob", "plg"):
+	case containsAny(combined, "投资", "并购", "融资", "预算", "定价", "出海", "商业", "扩张", "现金流", "to b", "tob", "plg", "创业"):
 		domain = "business"
 	}
 
@@ -48,7 +48,7 @@ func ExtractTopicAndOptions(question, contextStr string) (topic, optA, optB, dom
 			return cleanQ, a, b, domain
 		}
 	}
-	return cleanQ, "激进突破路径（高投入重构/主动进攻）", "渐进演进路径（分阶段验证/稳健防守）", domain
+	return cleanQ, "更主动的方案", "更稳妥的方案", domain
 }
 
 func containsAny(haystack string, needles ...string) bool {
@@ -68,61 +68,61 @@ func GenerateDemoProposal(question, ctx string, seat SeatConfig) string {
 		if len(r) > 120 {
 			r = r[:120]
 		}
-		ctxNote = fmt.Sprintf("\n- **已知边界纳入考量**：`%s`", string(r))
+		ctxNote = fmt.Sprintf("\n- **结合你给出的背景**：`%s`", string(r))
 	}
 
 	metrics := map[string][3]string{
-		"tech":      {"系统可演进性、MTTR 故障恢复与研发吞吐率", "技术债复利与迁移停机窗口", "灰度双写与流量切分"},
-		"business":  {"LTV/CAC 单位经济模型、回本周期与毛利结构", "现金流消耗率（Burn Rate）与大客户定制泥潭", "最小付费闭环验证（Paid PoC）"},
-		"career":    {"能力复利斜率、人脉杠杆与下行期权保护", "沉没成本锁定与平台光环幻觉", "低成本副业/顾问式前置验证"},
-		"strategic": {"核心杠杆率、不可逆成本与长期生态位", "资源分散与组织执行熵增", "两阶段里程碑门禁（Stage-Gate）"},
+		"tech":     {"长期维护成本、系统稳定性和团队上手难度", "迁移风险和中途返工成本", "小范围灰度验证"},
+		"business": {"投入产出比、回款速度和客户留存", "现金流压力和精力分散", "小规模付费试点"},
+		"career":   {"核心能力积累、经济压力和未来选择面", "时间沉没成本和信息差风险", "先做低成本的实地调研和试水"},
+		"general":  {"核心目标匹配度、实际成本和容错空间", "前期乐观误判和隐性代价", "分阶段验证再拍板"},
 	}[domain]
 
 	switch seat.StanceID {
 	case "first_principles", "blue_proponent":
 		return fmt.Sprintf(
-			"### 核心主张：以「底层变量解耦」重构选择框架，有条件主推【%s + 模块化护栏】\n\n"+
-				"从第一性原理审视「**%s**」，表面上是在 **%s** 与 **%s** 之间做非黑即白的二选一，但决定成败的第一性变量其实是 **%s**。%s\n\n"+
-				"#### 1. 结构性推演\n"+
-				"- **为什么单纯守旧不可取**：若仅停留在纯防守姿态，隐性机会成本将在 6–12 个月内呈指数级放大。\n"+
-				"- **关键破局点**：将【%s】中不可逆的重资产投入剥离，保留其高杠杆内核，用标准化接口隔离局部复杂度。\n\n"+
-				"#### 2. 建议执行结构\n"+
-				"1. **第一阶段（第 1–4 周）**：仅在最高收益密度的 20%% 场景切入【%s】。\n"+
-				"2. **第二阶段（第 5–12 周）**：通过 %s 验证真实边际收益，达标后再全面替代旧路径。",
-			optA, topic, optA, optB, metrics[0], ctxNote, optA, optA, metrics[2],
+			"### 核心判断：不要停留在表面二选一，有条件优先考虑【%s】\n\n"+
+				"回到「**%s**」这个问题的本质，真正决定结果好坏的，是 **%s**。%s\n\n"+
+				"#### 1. 关键分析\n"+
+				"- **为什么不能只图眼下省心**：如果只选【%s】而忽略长期瓶颈，半年到一年后往往还是得回头面对同样的问题。\n"+
+				"- **关键前提**：选择【%s】前，先把最核心的门槛和必备条件拆出来核实清楚，不要靠直觉硬上。\n\n"+
+				"#### 2. 建议做法\n"+
+				"1. **第一步（1–2 周内）**：围绕【%s】列出最硬的 3 个现实门槛，逐项拿真实信息核验。\n"+
+				"2. **第二步（1 个月内）**：通过%s确认真实反馈，达标再全力推进。",
+			optA, topic, metrics[0], ctxNote, optB, optA, optA, metrics[2],
 		)
 	case "devils_advocate", "red_prosecutor":
 		return fmt.Sprintf(
-			"### 核心主张：红队事前验尸（Pre-mortem）警示——警惕【%s】的乐观幻觉，倾向以【%s】筑底\n\n"+
-				"假设我们在 12 个月后回头看，发现针对「**%s**」的决策彻底失败，最可能的死因是低估了 **%s**。%s\n\n"+
-				"#### 1. 隐含假设刺破\n"+
-				"- **资源带宽幻觉**：一旦遭遇真实摩擦，双线重投入会迅速拖垮核心执行力。\n"+
-				"- **不可逆切换代价**：一旦跨过单向门，回滚成本将高达初始投入的 `3–5 倍`。\n\n"+
-				"#### 2. 红队替代方案\n"+
-				"- 现阶段应以 **【%s】作为安全基本盘**，先将存量效率推至极限。\n"+
-				"- 仅允许动用不超过 **15%%–20%% 的封顶机动资源** 对【%s】做沙盒压测，未拿到硬数据前严禁全盘押注。",
-			optA, optB, topic, metrics[1], ctxNote, optB, optA,
+			"### 核心判断：警惕对【%s】的过度乐观，现阶段更建议先以【%s】托底\n\n"+
+				"围绕「**%s**」，很多踩坑案例不是方向错了，而是低估了 **%s**。%s\n\n"+
+				"#### 1. 最容易忽略的风险\n"+
+				"- **精力与成本低估**：同时兼顾两边往往两边都做不深，真正遇到困难时容错空间很小。\n"+
+				"- **反悔成本高**：如果【%s】需要长期锁定时间或资金，一旦中途发现不合适，回头代价很大。\n\n"+
+				"#### 2. 更稳妥的替代思路\n"+
+				"- 先以 **【%s】稳住基本盘**，确保最坏情况也能兜住底线。\n"+
+				"- 在投入可控的前提下，先花少量时间精力对【%s】做真实试水，拿到硬证据再决定是否切换。",
+			optA, optB, topic, metrics[1], ctxNote, optA, optB, optA,
 		)
 	case "pragmatic_operator", "user_humanist":
 		return fmt.Sprintf(
-			"### 核心主张：拒绝一步到位的理想主义，采用「%s稳盘 → %s增量切入」的双轨制务实路径\n\n"+
-				"围绕「**%s**」，从一线组织落地与激励相容视角来看，最危险的是**方案超出当前团队的执行承接极限**。%s\n\n"+
-				"#### 可落地的三步闭环（MVP）\n"+
-				"1. **前 30 天（稳盘聚焦）**：依托【%s】确立基准稳定性/现金流，明确唯一直接负责人（DRI）。\n"+
-				"2. **第 31–60 天（单点验证）**：选取单一高价值切口试水【%s】，通过 %s 获取真实反馈。\n"+
-				"3. **第 61–90 天（门禁拍板）**：若核心指标提升超 `25%%` 则全面切换，否则果断回收资源。",
-			optB, optA, topic, ctxNote, optB, optA, metrics[2],
+			"### 核心判断：优先走「先用【%s】稳住，再低成本验证【%s】」的务实路线\n\n"+
+				"看「**%s**」不能只看纸面最优，更要看现阶段的精力、心理承受力和现实门槛能不能接住。%s\n\n"+
+				"#### 眼下可落地的三步\n"+
+				"1. **先把底盘稳住**：围绕【%s】把近期最确定的收益或退路落袋，减少焦虑感。\n"+
+				"2. **定一个小验证动作**：利用空余精力通过%s，亲自测试【%s】到底适不适合自己。\n"+
+				"3. **设一个明确截止点**：到节点根据真实结果拍板，避免一直纠结内耗。",
+			optB, optA, topic, ctxNote, optB, metrics[2], optA,
 		)
 	default:
 		return fmt.Sprintf(
-			"### 核心主张：非对称赔率组合（杠铃策略）——80%% 仓位锁死确定性，20%% 高赔率期权押注终局\n\n"+
-				"从期望值（EV）与二阶博弈视角分析「**%s**」，须严格区分**单向门（不可逆）**与**双向门（可回滚）**决策。%s\n\n"+
-				"| 维度 | 全力押注【%s】 | 保守固守【%s】 | 杠铃期权组合（推荐） |\n"+
+			"### 核心判断：分清可逆与不可逆，优先保底线、再留【%s】的后手\n\n"+
+				"针对「**%s**」，算清时间账、经济账和退路，比赌单一结果更重要。%s\n\n"+
+				"| 维度 | 直接选【%s】 | 直接选【%s】 | 先稳盘再验证（推荐） |\n"+
 				"| :--- | :---: | :---: | :---: |\n"+
-				"| 成功上限（Upside） | 极高 (`9.0/10`) | 中等 (`5.5/10`) | 高 (`8.5/10`) |\n"+
-				"| 尾部失控风险 | 高 (`42%%`) | 低 (`12%%`) | 极低 (`<10%%`) |\n\n"+
-				"- **最优解结构**：用【%s】锁定确定性生存下限，同步将增量实验锚定在【%s】博取长期上限。",
-			topic, ctxNote, optA, optB, optB, optA,
+				"| 长期上限 | 较高 | 中等 | 较高 |\n"+
+				"| 踩坑代价 | 较高 | 较低 | 较低 |\n\n"+
+				"- **综合建议**：先用【%s】守住最坏情况下的底线，同时留出明确窗口去核实【%s】的真实机会。",
+			optA, topic, ctxNote, optA, optB, optB, optA,
 		)
 	}
 }
@@ -149,10 +149,10 @@ func GenerateDemoPeerReview(seat SeatConfig, reviewerAlias string, allAliases []
 	ranking = append(ranking, others[insertPos:]...)
 
 	pool := [][2]string{
-		{"底层变量拆解犀利，抓住了长期上限与核心杠杆。", "对早期执行摩擦估算偏乐观，缺少极端承压下的降级预案。"},
-		{"风险边界意识极强，事前验尸精准刺破了幸存者偏差。", "防御姿态偏保守，若长期停留在安全区可能错失战略窗口。"},
-		{"分阶段里程碑与最小闭环（MVP）设计具备极强的即刻可执行性。", "双轨并行期间可能出现团队注意力撕裂，需补充物理资源隔离规则。"},
-		{"单向门/双向门区分与杠铃赔率框架严谨，兼顾下限安全与上限期权。", "定量门禁指标的采集口径需进一步具象化，避免执行层各自解读。"},
+		{"抓住了核心目标和长期利弊，方向判断很清楚。", "对前期执行难度和现实门槛估计偏乐观，缺少保底退路。"},
+		{"风险意识很强，点出了最容易踩的隐性坑。", "整体偏保守，如果一直停留在安全区可能会错过合适窗口。"},
+		{"步骤具体、节奏务实，眼下就能照着验证推进。", "两边兼顾时容易分散精力，需要定清主次和截止节点。"},
+		{"兼顾了底线安全与长期机会，权衡比较平衡。", "还缺少具体的判断标准，容易在犹豫中拖延拍板。"},
 	}
 
 	n := len(ranking)
@@ -165,7 +165,7 @@ func GenerateDemoPeerReview(seat SeatConfig, reviewerAlias string, allAliases []
 				break
 			}
 		}
-		base := 9.0 - (float64(rankPos)/float64(maxInt(1, n-1)))*1.6
+		base := 8.8 - (float64(rankPos)/float64(maxInt(1, n-1)))*1.5
 		pair := pool[(idx+h)%len(pool)]
 		evals = append(evals, map[string]any{
 			"alias": alias,
@@ -186,25 +186,25 @@ func GenerateDemoPeerReview(seat SeatConfig, reviewerAlias string, allAliases []
 func GenerateDemoRebuttal(question, ctx string, seat SeatConfig, alias string, roundNum int) string {
 	topic, optA, optB, _ := ExtractTopicAndOptions(question, ctx)
 	action := "INTEGRATE"
-	rebuttal := "回应『双轨制可能分散精力』的质疑：只要明确 80% 存量稳盘与 20% 创新突击组物理隔离考核，即可消除摇摆。"
-	concessions := "融合量化赔率阈值与红队熔断红线，将阶段跃迁条件锁定为第 45 天硬指标门禁。"
-	conf := 89
+	rebuttal := fmt.Sprintf("回应『同时兼顾容易分散精力』的批评：并不是五五开摇摆，而是以【%s】为主线，只用有限时间核实【%s】的关键前提。", optB, optA)
+	concessions := "采纳其他视角的提醒：必须提前定好明确的判断标准和截止时间，到期不达标就果断止步。"
+	conf := 86
 
 	if roundNum == 1 && (seat.StanceID == "devils_advocate" || seat.StanceID == "red_prosecutor") {
 		action = "DEFEND"
-		rebuttal = fmt.Sprintf("反驳激进派关于『踏空焦虑』的假设：过早重仓【%s】导致的失血远多于慢半拍；但同意不能永久固守【%s】。", optA, optB)
-		concessions = fmt.Sprintf("同意设立独立小规模特遣单元验证【%s】，但预算硬顶不得突破 20%%。", optA)
-		conf = 85
+		rebuttal = fmt.Sprintf("坚持风险提醒：在关键前提未核实前直接全押【%s】，反悔成本太高；但同意不能无限期停留在【%s】。", optA, optB)
+		concessions = fmt.Sprintf("同意给【%s】留出一个有明确上限的验证窗口，只要拿到真实反馈就支持推进。", optA)
+		conf = 84
 	} else if roundNum >= 2 {
-		conf = 93
+		conf = 90
 	}
 
 	refined := fmt.Sprintf(
-		"**【方案 %s · 第 %d 轮演进升级版】针对「%s」的融合协议：**\n\n"+
-			"1. **底线隔离（80%% 资源）**：依托【%s】确保基本盘零抖动，严禁核心主干团队分心双线作战。\n"+
-			"2. **高赔率突击（20%% 封顶资源）**：独立小闭环攻坚【%s】最高价值切口，采用可逆双向门设计。\n"+
-			"3. **硬性升舱门禁（Stage-Gate）**：设定 45 天验证期——指标优于基线 `≥25%%` 方可切换主航道，跌破红线立即熔断回退。",
-		alias, roundNum, topic, optB, optA,
+		"**【方案 %s · 修正版】关于「%s」的建议：**\n\n"+
+			"1. **明确主线**：现阶段先把【%s】作为主要抓手，确保最坏情况也有稳妥退路。\n"+
+			"2. **限时验证**：设定 1–2 个月的核验窗口，重点验证【%s】最关键的现实门槛与真实意愿。\n"+
+			"3. **按证据拍板**：到期只看实际拿到的反馈和条件——达标就果断转向，不达标就踏实走主线，不再内耗。",
+		alias, topic, optB, optA,
 	)
 
 	b, _ := json.MarshalIndent(map[string]any{
@@ -220,7 +220,7 @@ func GenerateDemoRebuttal(question, ctx string, seat SeatConfig, alias string, r
 func GenerateDemoFinalVote(preferredOrder []string) string {
 	scores := map[string]any{}
 	for idx, a := range preferredOrder {
-		sb := round1(9.3 - float64(idx)*0.45)
+		sb := round1(9.0 - float64(idx)*0.45)
 		scores[a] = map[string]float64{
 			"logic": round1(sb + 0.2), "feasibility": round1(sb + 0.1), "risk_control": sb, "insight": round1(sb - 0.1),
 		}
@@ -229,50 +229,42 @@ func GenerateDemoFinalVote(preferredOrder []string) string {
 		"ranking":        preferredOrder,
 		"scores":         scores,
 		"endorsed_alias": preferredOrder[0],
-		"rationale":      fmt.Sprintf("方案 %s 最完整地融合了底层杠杆突破、分阶段验证闭环与尾部风险硬熔断，风险调整后期望收益最高。", preferredOrder[0]),
-		"caveat":         "执行中须严防『80/20 双轨』演变为职责不清的五五开内耗，必须指定单一直接负责人（DRI）。",
+		"rationale":      fmt.Sprintf("方案 %s 兼顾了现实底线、长期空间和清晰的时间节点，最容易落地执行。", preferredOrder[0]),
+		"caveat":         "执行时一定要定清主次和截止日期，避免长时间在两个方向间摇摆内耗。",
 	}, "", "  ")
 	return "```json\n" + string(b) + "\n```"
 }
 
 func GenerateDemoSynthesis(question, ctx string, sb Scoreboard) string {
 	_, optA, optB, _ := ExtractTopicAndOptions(question, ctx)
-	winAlias, winName := "Alpha", "首席胜出方案"
+	winAlias, winName := "Alpha", "胜出方案"
 	if len(sb.Leaderboard) > 0 {
 		winAlias = sb.Leaderboard[0].Alias
 		winName = sb.Leaderboard[0].DisplayName
 	}
 	return fmt.Sprintf(
-		"### 一、核心裁决结论（Executive Verdict）\n\n"+
-			"经过多席位独立盲评立论、匿名交叉质询与多轮对抗演进，枢机院以 **%d%% 共识度（Kendall's W = `%.3f`）** 裁定：\n\n"+
-			"> **拒绝在「裸奔激进切换【%s】」与「被动固守【%s】」之间做静态二选一。共同最优解是采用『80/20 物理隔离杠铃策略 + 45 天硬性门禁跃迁协议』（以胜出的方案 %s / %s 演进版为蓝本，并嵌入红队熔断条款）。**\n\n"+
-			"---\n\n"+
-			"### 二、共同最优解完整架构\n\n"+
-			"1. **基本盘护城河（80%% 资源锁定【%s】）**：保障确定性现金流/系统鲁棒性，将不可逆的『单向门风险』挡在主干之外。\n"+
-			"2. **高赔率看涨期权（20%% 封顶资源攻坚【%s】）**：独立闭环小组针对收益密度最高的单一核心场景构建 MVP。\n"+
-			"3. **第 45 天客观跃迁门禁**：试点核心回报率超越基线 **`≥ 25%%`** 方可扩容升舱，否则立即止损归档。\n\n"+
-			"---\n\n"+
-			"### 三、思想碰撞如何修正了单一 AI 盲区？\n\n"+
-			"| 争论焦点 | 初始单视角偏差 | 交叉质询与交锋后的升级共识 |\n"+
-			"| :--- | :--- | :--- |\n"+
-			"| **时机与节奏** | 激进席位倾向一步到位切入【%s】 | 引入 **双向门灰度验证**，拆解为低成本期权试错 |\n"+
-			"| **机会成本** | 红队席位早期倾向长期固守【%s】 | 承认中长期天花板，开辟 **20%% 封顶特遣试验田** |\n"+
-			"| **组织执行** | 双轨并行易引发团队注意力撕裂 | 增补 **物理职责隔离 + 单一直接负责人（DRI）** 刚性纪律 |\n\n"+
-			"---\n\n"+
-			"### 四、风险矩阵与红队熔断预案\n\n"+
-			"- **试点范围蔓延吞噬主业带宽**：严格执行 20%% 资源硬顶；主干关键指标下滑超 `5%%` 无条件熔断回防。\n"+
-			"- **验证指标口径失真**：由红队审计视角预先书面锁定验收指标，拒绝虚荣数据。\n\n"+
-			"---\n\n"+
-			"### 五、少数派保留意见与结论反转条件\n\n"+
-			"1. **立即全仓转向【%s】**：外部范式突变导致【%s】在 6 个月内确定性失效，且具备 ≥12 个月安全缓冲储备。\n"+
-			"2. **100%% 收缩回防【%s】**：核心容错生存周期（Runway）不足 3 个月。\n\n"+
-			"---\n\n"+
-			"### 六、即刻行动路线图\n\n"+
-			"- **第 1–7 天**：书面冻结【%s】基本盘目标与【%s】20%% 试点边界，任命试点唯一 DRI 并敲定 3 项硬指标。\n"+
-			"- **第 8–35 天**：在隔离局部场景运行【%s】最小闭环，按周审计边际成本。\n"+
-			"- **第 36–45 天**：对照预设阈值执行终审拍板（扩容升舱或止损归档）。",
-		sb.ConsensusIndex, sb.KendallsW, optA, optB, winAlias, winName,
-		optB, optA, optA, optB, optA, optB, optB, optB, optA, optA,
+		"> *（当前为离线演示沙盒生成的模拟结论；连接真实模型后将由真实 AI 结合你的具体情况深度讨论。）*\n\n"+
+			"### 一、直接结论\n\n"+
+			"综合多方讨论（共识度 **%d%%**，参考方案 %s / %s）：建议**先以【%s】稳住眼下的基本盘，同时在明确时间期限内，针对【%s】做一次低成本的真实核验**，拿到硬反馈后再决定是否切换。\n\n"+
+			"### 二、核心理由与权衡\n\n"+
+			"- **先稳住底线**：直接押注【%s】在前提未充分核实时容错率较低；先做好【%s】的准备，能避免被动陷入进退两难。\n"+
+			"- **保留上升空间**：彻底放弃【%s】可能留下遗憾，用有限精力做前置验证，既不耽误主线，也能看清真实门槛。\n\n"+
+			"### 三、几位 AI 的主要分歧与互相纠偏\n\n"+
+			"- **看重长期机会的一方**担心只选【%s】会受限于天花板，提醒不要因为怕麻烦直接关掉【%s】的大门。\n"+
+			"- **看重风险和现实条件的一方**指出【%s】隐性成本和失败代价更高，最终双方收敛到「明确主次 + 设定截止节点按证据拍板」。\n\n"+
+			"### 四、最大风险与结论反转条件\n\n"+
+			"- **最大风险**：两边都想抓却没有时间边界，最后两头落空。\n"+
+			"- **什么时候直接选【%s】**：当你已经拿到了明确的硬条件支持、资源充足且亲自验证过自己确实想走这条路。\n"+
+			"- **什么时候果断只选【%s】**：如果现实时间或经济缓冲非常紧张，应立刻停止分心，全力稳住主线。\n\n"+
+			"### 五、接下来可以立刻做的事\n\n"+
+			"1. 写下【%s】最核心的 3 个现实门槛，本周内找真实信息或过来人逐项核实。\n"+
+			"2. 同时按【%s】的标准推进核心准备，不把所有希望押在单一假设上。\n"+
+			"3. 给自己定一个明确的截止日期，届时只凭真实结果拍板。",
+		sb.ConsensusIndex, winAlias, winName, optB, optA,
+		optA, optB, optA,
+		optB, optA, optA,
+		optA, optB,
+		optA, optB,
 	)
 }
 

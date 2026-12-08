@@ -197,9 +197,9 @@ async def stream_llm_completion(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.6,
-    max_tokens: int = 2400,
+    max_tokens: int = 4096,
     on_chunk: Optional[Callable[[str], Any]] = None,
-    timeout_sec: float = 110.0,
+    timeout_sec: float = 150.0,
     bridge_hub: Any = None,
 ) -> LLMCallResult:
     """Execute async streaming LLM call (Local Subscription CLI, Remote Laptop Bridge, Anthropic API, or OpenAI SSE)."""
@@ -217,7 +217,7 @@ async def stream_llm_completion(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     on_chunk=on_chunk,
-                    timeout_sec=max(timeout_sec, 150.0),
+                    timeout_sec=max(timeout_sec, 180.0),
                 )
             else:
                 content, latency_ms, err = await run_subscription_cli(
@@ -227,7 +227,7 @@ async def stream_llm_completion(
                     user_prompt=user_prompt,
                     custom_binary_path=api_key,
                     on_chunk=on_chunk,
-                    timeout_sec=max(timeout_sec, 150.0),
+                    timeout_sec=max(timeout_sec, 180.0),
                 )
             est_tokens = max(1, (len(content) + len(user_prompt)) // 3) if content else 0
             return LLMCallResult(
@@ -308,13 +308,15 @@ async def _stream_openai_compatible(
         "messages": messages,
         "stream": True,
     }
-    # Reasoning models (o1/o3/deepseek-reasoner) sometimes reject custom temperature
-    if not any(tag in model.lower() for tag in ("o1", "o3", "reasoner")):
+    # Reasoning models (o1/o3/o4/deepseek-reasoner/qwq) sometimes reject custom temperature
+    if not any(tag in model.lower() for tag in ("o1", "o3", "o4", "reasoner", "qwq")):
         body["temperature"] = temperature
-        body["max_tokens"] = max_tokens
+        eff_max = max(max_tokens, 8192) if max_tokens > 0 else 8192
+        body["max_tokens"] = eff_max
 
     chunks: List[str] = []
     reasoning_chunks: List[str] = []
+    finish_reason = ""
     total_tokens = 0
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
@@ -347,8 +349,10 @@ async def _stream_openai_compatible(
                 choices = pkt.get("choices") or []
                 if not choices:
                     continue
+                if choices[0].get("finish_reason"):
+                    finish_reason = str(choices[0]["finish_reason"])
                 delta = choices[0].get("delta") or {}
-                r_piece = delta.get("reasoning_content") or ""
+                r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 if r_piece:
                     reasoning_chunks.append(r_piece)
                 piece = delta.get("content") or ""
@@ -361,6 +365,18 @@ async def _stream_openai_compatible(
 
     full_text = "".join(chunks).strip()
     reasoning_text = "".join(reasoning_chunks).strip()
+    if not full_text and reasoning_text:
+        msg = "模型思考内容耗尽输出额度，未返回正文（请重试或更换模型）"
+        if finish_reason:
+            msg = f"{msg} [finish_reason={finish_reason}]"
+        return LLMCallResult(
+            content="",
+            reasoning=reasoning_text,
+            provider=provider,
+            model=model,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            error=msg,
+        )
     if not total_tokens:
         total_tokens = max(1, (len(full_text) + len(reasoning_text) + len(user_prompt)) // 3)
     return LLMCallResult(
@@ -394,7 +410,7 @@ async def _stream_anthropic(
     }
     body: Dict[str, Any] = {
         "model": model,
-        "max_tokens": max_tokens,
+        "max_tokens": max(max_tokens, 4096),
         "temperature": min(1.0, temperature),
         "messages": [{"role": "user", "content": user_prompt}],
         "stream": True,

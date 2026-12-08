@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -246,10 +247,10 @@ func RunSubscriptionCLI(
 		return "", 0, fmt.Sprintf("本机未检测到 %s。请先在终端运行 `%s` 登录订阅。", spec.Title, spec.InstallCmd)
 	}
 
-	guard := "【纯文本决策思辨模式】本次任务仅进行逻辑分析、辩论评审或结构化裁决输出。请勿调用任何修改文件或执行命令的工具，直接输出你的文字或 JSON 回答。\n\n"
+	guard := "请直接用纯文本或要求的 JSON 回答，不要调用任何本地工具、不要读写文件或执行命令。\n\n"
 	fullPrompt := guard + userPrompt
 	if strings.TrimSpace(systemPrompt) != "" {
-		fullPrompt = guard + "【角色与系统指令】\n" + systemPrompt + "\n\n" + userPrompt
+		fullPrompt = guard + "【角色与要求】\n" + systemPrompt + "\n\n" + userPrompt
 	}
 
 	cleanModel := strings.TrimSpace(model)
@@ -265,6 +266,7 @@ func RunSubscriptionCLI(
 	}
 
 	var args []string
+	stdinPayload := fullPrompt
 	switch subID {
 	case "chatgpt_sub":
 		args = []string{"exec", "--skip-git-repo-check", "--sandbox", "read-only"}
@@ -279,27 +281,45 @@ func RunSubscriptionCLI(
 		}
 	default:
 		baseLower := strings.ToLower(filepath.Base(bin))
-		args = []string{"-p", "请阅读标准输入中的完整决策议题与格式要求并直接作答："}
 		if strings.HasPrefix(baseLower, "agy") {
-			args = append(args, "--output-format", "text")
-		}
-		if cleanModel != "" {
-			args = append(args, "--model", cleanModel)
+			// agy CLI ignores stdin when -p is provided; always pass the complete prompt via -p after flags.
+			args = []string{"--output-format", "text", "--disable-slash-commands"}
+			if cleanModel != "" {
+				args = append(args, "--model", cleanModel)
+			}
+			args = append(args, "-p", fullPrompt)
+			stdinPayload = ""
+		} else {
+			if len([]rune(fullPrompt)) <= 6000 {
+				args = []string{"-p", fullPrompt}
+				stdinPayload = ""
+			} else {
+				args = []string{"-p", "请阅读标准输入中的完整问题与要求并直接作答："}
+			}
+			if cleanModel != "" {
+				args = append(args, "--model", cleanModel)
+			}
 		}
 	}
 
-	out, runErr := execStreamingSubprocess(ctx, bin, args, fullPrompt, tmpDir, filteredSubscriptionEnv(subID), onChunk)
-	if runErr != nil && subID == "chatgpt_sub" && out == "" {
-		// Retry minimal codex exec - for older Codex CLI builds
-		fbArgs := []string{"exec"}
-		if cleanModel != "" {
-			fbArgs = append(fbArgs, "--model", cleanModel)
+	out, runErr := execStreamingSubprocess(ctx, bin, args, stdinPayload, tmpDir, filteredSubscriptionEnv(subID), onChunk)
+	if runErr != nil && ctx.Err() == nil && subID == "chatgpt_sub" && strings.TrimSpace(out) == "" {
+		lowErr := strings.ToLower(runErr.Error())
+		if strings.Contains(lowErr, "unknown") || strings.Contains(lowErr, "unexpected") || strings.Contains(lowErr, "unrecognized") {
+			// Retry minimal codex exec - for older Codex CLI builds
+			fbArgs := []string{"exec"}
+			if cleanModel != "" {
+				fbArgs = append(fbArgs, "--model", cleanModel)
+			}
+			fbArgs = append(fbArgs, "-")
+			out, runErr = execStreamingSubprocess(ctx, bin, fbArgs, fullPrompt, tmpDir, filteredSubscriptionEnv(subID), onChunk)
 		}
-		fbArgs = append(fbArgs, "-")
-		out, runErr = execStreamingSubprocess(ctx, bin, fbArgs, fullPrompt, tmpDir, filteredSubscriptionEnv(subID), onChunk)
 	}
 
 	elapsed := int(time.Since(t0).Milliseconds())
+	if ctx.Err() != nil {
+		return "", elapsed, ctx.Err().Error()
+	}
 	if runErr != nil && strings.TrimSpace(out) == "" {
 		return "", elapsed, runErr.Error()
 	}
@@ -315,7 +335,7 @@ func execStreamingSubprocess(
 	env []string,
 	onChunk func(string),
 ) (string, error) {
-	cctx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	var cmd *exec.Cmd
@@ -329,7 +349,9 @@ func execStreamingSubprocess(
 	hideSubprocessWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = env
-	cmd.Stdin = strings.NewReader(stdinText)
+	if stdinText != "" {
+		cmd.Stdin = strings.NewReader(stdinText)
+	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -355,9 +377,15 @@ func execStreamingSubprocess(
 
 	waitErr := cmd.Wait()
 	if waitErr != nil && strings.TrimSpace(outBuf.String()) == "" {
+		if errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return "", fmt.Errorf("模型响应超过 180 秒超时（若是 XHigh 等深度思考模型，建议改选 High/Medium 档位或使用「快速合议」模式）")
+		}
 		errMsg := strings.TrimSpace(stripANSI(stderrBuf.String()))
 		if len(errMsg) > 280 {
 			errMsg = errMsg[:280]
+		}
+		if errMsg == "" {
+			return "", waitErr
 		}
 		return "", fmt.Errorf("%s: %s", waitErr.Error(), errMsg)
 	}
@@ -1240,13 +1268,20 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 
 	body := map[string]any{"model": ep.Model, "messages": msgs, "stream": true}
 	lowM := strings.ToLower(ep.Model)
-	if !strings.Contains(lowM, "o1") && !strings.Contains(lowM, "o3") && !strings.Contains(lowM, "reasoner") {
+	isStrictReasoning := strings.Contains(lowM, "o1") || strings.Contains(lowM, "o3") || strings.Contains(lowM, "o4") || strings.Contains(lowM, "reasoner") || strings.Contains(lowM, "qwq")
+	if !isStrictReasoning {
 		body["temperature"] = temp
-		body["max_tokens"] = maxToks
+		effMax := maxToks
+		if effMax > 0 && effMax < 8192 {
+			effMax = 8192
+		}
+		if effMax > 0 {
+			body["max_tokens"] = effMax
+		}
 	}
 
 	b, _ := json.Marshal(body)
-	cctx, cancel := context.WithTimeout(ctx, 110*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, ep.Transport+"/chat/completions", bytes.NewReader(b))
@@ -1274,6 +1309,7 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 	}
 
 	var outBuf, reasonBuf strings.Builder
+	finishReason := ""
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -1294,8 +1330,11 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 			continue
 		}
 		c0, _ := choices[0].(map[string]any)
+		if fr := asString(c0["finish_reason"]); fr != "" {
+			finishReason = fr
+		}
 		delta, _ := c0["delta"].(map[string]any)
-		if rc := asString(delta["reasoning_content"]); rc != "" {
+		if rc := firstNonEmpty(asString(delta["reasoning_content"]), asString(delta["reasoning"])); rc != "" {
 			reasonBuf.WriteString(rc)
 		}
 		if piece, ok := delta["content"].(string); ok && piece != "" {
@@ -1305,12 +1344,27 @@ func streamOpenAIHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, usrPr
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil && strings.TrimSpace(outBuf.String()) == "" {
+		return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: err.Error()}
+	}
 	txt := strings.TrimSpace(outBuf.String())
+	reasonTxt := strings.TrimSpace(reasonBuf.String())
+	if txt == "" && reasonTxt != "" {
+		msg := "模型思考内容耗尽输出额度，未返回正文（请重试或更换模型）"
+		if finishReason != "" {
+			msg = fmt.Sprintf("%s [finish_reason=%s]", msg, finishReason)
+		}
+		return LLMResult{
+			Reasoning: reasonTxt,
+			LatencyMs: int(time.Since(t0).Milliseconds()),
+			Error:     msg,
+		}
+	}
 	return LLMResult{
 		Content:   txt,
-		Reasoning: strings.TrimSpace(reasonBuf.String()),
+		Reasoning: reasonTxt,
 		LatencyMs: int(time.Since(t0).Milliseconds()),
-		Tokens:    maxInt(1, (len(txt)+len(usrPrompt))/3),
+		Tokens:    maxInt(1, (len(txt)+len(reasonTxt)+len(usrPrompt))/3),
 	}
 }
 
@@ -1319,9 +1373,13 @@ func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, us
 	if temp > 1.0 {
 		temp = 1.0
 	}
+	effMax := maxToks
+	if effMax < 4096 {
+		effMax = 4096
+	}
 	body := map[string]any{
 		"model":       ep.Model,
-		"max_tokens":  maxToks,
+		"max_tokens":  effMax,
 		"temperature": temp,
 		"messages":    []map[string]string{{"role": "user", "content": usrPrompt}},
 		"stream":      true,
@@ -1330,7 +1388,7 @@ func streamAnthropicHTTP(ctx context.Context, ep ResolvedEndpoint, sysPrompt, us
 		body["system"] = sysPrompt
 	}
 	b, _ := json.Marshal(body)
-	cctx, cancel := context.WithTimeout(ctx, 110*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, ep.Transport+"/messages", bytes.NewReader(b))

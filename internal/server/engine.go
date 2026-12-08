@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const plainStyleRule = "表达原则：用自然、平实、像资深同行面对面聊天一样的中文直说重点，紧扣用户给出的具体背景、数字与限制条件，给出明确判断和具体做法。禁止堆砌空洞的商学院或互联网黑话（如“杠铃策略、单向门/双向门、生态位锁定、DRI、赋能、抓手、MVP、Runway、二阶博弈”等，除非用户提问本身就是企业经营或投资话题）。"
+
 var coreAutoStances = []string{
 	"first_principles",
 	"devils_advocate",
@@ -33,11 +35,11 @@ func domainStanceOrder(question, ctxText string) ([]string, string) {
 	}
 	tech := score("架构", "数据库", "微服务", "性能", "系统", "技术", "代码", "部署", "ai", "模型", "开源", "rust", "go", "postgres", "tidb", "api")
 	biz := score("战略", "商业", "saas", "客户", "增长", "市场", "定价", "融资", "营收", "plg", "私有化", "商业化", "竞争")
-	fin := score("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力")
-	people := score("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙")
+	fin := score("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力", "存款", "国债", "基金", "定投", "买房", "首付", "理财")
+	people := score("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙", "硕士", "博士", "读博", "毕业", "工作", "留学", "转行", "考研", "结婚", "生活", "孩子", "教育", "学习", "跳槽", "定居")
 
-	best := "biz"
-	bestVal := biz
+	best := "people"
+	bestVal := people
 	if tech > bestVal {
 		best = "tech"
 		bestVal = tech
@@ -46,20 +48,20 @@ func domainStanceOrder(question, ctxText string) ([]string, string) {
 		best = "fin"
 		bestVal = fin
 	}
-	if people > bestVal {
-		best = "people"
-		bestVal = people
+	if biz > bestVal {
+		best = "biz"
+		bestVal = biz
 	}
 
 	switch best {
 	case "tech":
 		return []string{"first_principles", "pragmatic_operator", "devils_advocate", "quant_risk", "long_term_strategist", "user_humanist"}, "技术与架构议题"
 	case "fin":
-		return []string{"quant_risk", "devils_advocate", "first_principles", "long_term_strategist", "pragmatic_operator", "user_humanist"}, "预算与风险赔率议题"
-	case "people":
-		return []string{"user_humanist", "first_principles", "devils_advocate", "pragmatic_operator", "long_term_strategist", "quant_risk"}, "产品、组织与个人抉择议题"
+		return []string{"quant_risk", "devils_advocate", "pragmatic_operator", "long_term_strategist", "first_principles", "user_humanist"}, "资金与风险权衡议题"
+	case "biz":
+		return []string{"long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "first_principles", "user_humanist"}, "商业与业务抉择议题"
 	default:
-		return []string{"long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "user_humanist", "first_principles"}, "商业战略与路径抉择议题"
+		return []string{"first_principles", "pragmatic_operator", "devils_advocate", "long_term_strategist", "user_humanist", "quant_risk"}, "个人发展与现实抉择议题"
 	}
 }
 
@@ -71,25 +73,17 @@ func modelPreferredStances(s SeatConfig) []string {
 	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
 		return []string{"devils_advocate", "user_humanist"}
 	case strings.Contains(m, "gemini") || strings.Contains(m, "antigravity"):
-		return []string{"long_term_strategist", "first_principles"}
+		return []string{"pragmatic_operator", "long_term_strategist"}
 	case strings.Contains(m, "codex") || strings.Contains(m, "chatgpt") || strings.Contains(m, "openai") || strings.Contains(m, "gpt"):
 		return []string{"first_principles", "pragmatic_operator"}
 	case strings.Contains(m, "qwen") || strings.Contains(m, "kimi") || strings.Contains(m, "glm") || strings.Contains(m, "ollama"):
-		return []string{"pragmatic_operator", "quant_risk"}
+		return []string{"long_term_strategist", "quant_risk"}
 	default:
 		return nil
 	}
 }
 
-// AutoAssignSeatRoles assigns distinct, complementary, domain-aware roles to seats when auto-assignment is requested.
-func AutoAssignSeatRoles(
-	ctx context.Context,
-	seats []SeatConfig,
-	question, ctxText, mode string,
-	endpoints map[string]ResolvedEndpoint,
-	bridge *BridgeHub,
-	forceAll bool,
-) ([]SeatConfig, bool) {
+func applyRuleBasedSeatRoles(seats []SeatConfig, question, ctxText, mode string, forceAll bool) ([]SeatConfig, bool) {
 	if mode == "red_blue" {
 		rbOrder := []string{"blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"}
 		for i := range seats {
@@ -98,7 +92,7 @@ func AutoAssignSeatRoles(
 			seats[i].StanceID = rk
 			seats[i].StanceName = st.Name
 			seats[i].StancePrompt = st.Prompt
-			seats[i].RoleReason = "红蓝军对抗协议自动分派：" + st.Short
+			seats[i].RoleReason = "正反对抗自动分派：" + st.Short
 		}
 		return seats, true
 	}
@@ -157,64 +151,111 @@ func AutoAssignSeatRoles(
 		seats[i].StancePrompt = st.Prompt
 		seats[i].RoleReason = fmt.Sprintf("针对%s自动匹配：%s", domainLabel, st.Short)
 	}
+	return seats, true
+}
 
-	// Optional fast live LLM coordinator upgrade (never blocks on manual_relay, strict 15s timeout)
-	var coordEP *ResolvedEndpoint
+func pickCoordinatorEndpoint(seats []SeatConfig, endpoints map[string]ResolvedEndpoint) *ResolvedEndpoint {
+	// Prefer a fast HTTP API provider over slower local subscription CLIs when available.
+	for _, s := range seats {
+		ep, ok := endpoints[s.SeatID]
+		if !ok || ep.Provider == "demo" || ep.Provider == "manual_relay" {
+			continue
+		}
+		if ProviderCatalog[ep.Provider].Protocol != "subscription_cli" {
+			cp := ep
+			return &cp
+		}
+	}
 	for _, s := range seats {
 		ep, ok := endpoints[s.SeatID]
 		if ok && ep.Provider != "demo" && ep.Provider != "manual_relay" {
 			cp := ep
-			coordEP = &cp
-			break
+			return &cp
 		}
 	}
-	if coordEP != nil {
-		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
+	return nil
+}
 
-		var seatDesc []string
-		for _, s := range seats {
-			seatDesc = append(seatDesc, fmt.Sprintf("- %s: %s (%s)", s.SeatID, s.DisplayName, s.Model))
-		}
-		sysP := "你是多模型决策议事厅的职责协调官。请根据用户的具体议题，为每位参会 AI 分配互不重叠、互补的核心思辨职责。必须仅输出严格 JSON 对象，不要附加解释。"
-		usrP := fmt.Sprintf(
-			"【用户议题】%s\n【背景约束】%s\n【参会席位】\n%s\n\n可选 stance_id 仅限：%s\n请输出 JSON，格式如下：\n{\"seat_1\":{\"stance_id\":\"first_principles\",\"role_title\":\"4-10字针对本议题的职责名\",\"focus\":\"一句话具体负责什么\"}}",
-			question, ctxText, strings.Join(seatDesc, "\n"), strings.Join(coreAutoStances, ", "),
-		)
-		res := CallLiveModel(cctx, *coordEP, sysP, usrP, 0.2, 450, nil, bridge)
-		if res.Error == "" && strings.TrimSpace(res.Content) != "" {
-			if parsed := parseRoleAssignmentJSON(res.Content); len(parsed) > 0 {
-				usedLive := map[string]bool{}
-				for i := range seats {
-					entry, ok := parsed[seats[i].SeatID]
-					if !ok {
-						continue
-					}
-					stID := strings.TrimSpace(entry.StanceID)
-					stMeta, valid := CognitiveStances[stID]
-					if !valid || usedLive[stID] {
-						continue
-					}
-					usedLive[stID] = true
-					seats[i].StanceID = stID
-					title := strings.TrimSpace(entry.RoleTitle)
-					if title != "" && len([]rune(title)) <= 18 {
-						seats[i].StanceName = title
-					} else {
-						seats[i].StanceName = stMeta.Name
-					}
-					focus := strings.TrimSpace(entry.Focus)
-					if focus != "" {
-						seats[i].RoleReason = focus
-						seats[i].StancePrompt = fmt.Sprintf("【本议题专属职责】%s\n%s", focus, stMeta.Prompt)
-					} else {
-						seats[i].StancePrompt = stMeta.Prompt
-					}
-				}
-			}
-		}
+func refineSeatRolesWithCoordinator(
+	ctx context.Context,
+	seats []SeatConfig,
+	question, ctxText string,
+	endpoints map[string]ResolvedEndpoint,
+	bridge *BridgeHub,
+) []SeatConfig {
+	if ctx.Err() != nil {
+		return seats
+	}
+	coordEP := pickCoordinatorEndpoint(seats, endpoints)
+	if coordEP == nil {
+		return seats
 	}
 
+	cctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	var seatDesc []string
+	for _, s := range seats {
+		seatDesc = append(seatDesc, fmt.Sprintf("- %s: %s (%s)", s.SeatID, s.DisplayName, s.Model))
+	}
+	sysP := "你是多 AI 讨论的分工协调员。请严格围绕用户提出的具体问题和背景，为每位参会 AI 分配互不重叠、接地气的分析角度。不要使用空洞的商学院或互联网黑话，仅输出严格 JSON 对象，不要附加解释。"
+	usrP := fmt.Sprintf(
+		"【用户问题】%s\n【补充背景】%s\n【参会 AI】\n%s\n\n可选 stance_id 仅限：%s\n请输出 JSON，格式如下：\n{\"seat_1\":{\"stance_id\":\"first_principles\",\"role_title\":\"4-10字平实具体的角度名\",\"focus\":\"用一句大白话写清该 AI 专门负责分析哪一块问题\"}}",
+		question, ctxText, strings.Join(seatDesc, "\n"), strings.Join(coreAutoStances, ", "),
+	)
+	res := CallLiveModel(cctx, *coordEP, sysP, usrP, 0.2, 2048, nil, bridge)
+	if res.Error != "" || strings.TrimSpace(res.Content) == "" {
+		return seats
+	}
+	parsed := parseRoleAssignmentJSON(res.Content)
+	if len(parsed) == 0 {
+		return seats
+	}
+	usedLive := map[string]bool{}
+	for i := range seats {
+		entry, ok := parsed[seats[i].SeatID]
+		if !ok {
+			continue
+		}
+		stID := strings.TrimSpace(entry.StanceID)
+		stMeta, valid := CognitiveStances[stID]
+		if !valid || usedLive[stID] {
+			continue
+		}
+		usedLive[stID] = true
+		seats[i].StanceID = stID
+		title := strings.TrimSpace(entry.RoleTitle)
+		if title != "" && len([]rune(title)) <= 18 {
+			seats[i].StanceName = title
+		} else {
+			seats[i].StanceName = stMeta.Name
+		}
+		focus := strings.TrimSpace(entry.Focus)
+		if focus != "" {
+			seats[i].RoleReason = focus
+			// Keep the custom question-specific focus clean without appending generic boilerplate.
+			seats[i].StancePrompt = "【你的负责角度】" + focus
+		} else {
+			seats[i].StancePrompt = stMeta.Prompt
+		}
+	}
+	return seats
+}
+
+// AutoAssignSeatRoles assigns distinct, complementary, domain-aware roles to seats when auto-assignment is requested.
+func AutoAssignSeatRoles(
+	ctx context.Context,
+	seats []SeatConfig,
+	question, ctxText, mode string,
+	endpoints map[string]ResolvedEndpoint,
+	bridge *BridgeHub,
+	forceAll bool,
+) ([]SeatConfig, bool) {
+	seats, assigned := applyRuleBasedSeatRoles(seats, question, ctxText, mode, forceAll)
+	if !assigned || mode == "red_blue" {
+		return seats, assigned
+	}
+	seats = refineSeatRolesWithCoordinator(ctx, seats, question, ctxText, endpoints, bridge)
 	return seats, true
 }
 
@@ -264,6 +305,14 @@ func prepareSeats(req DeliberationRequest, snap StoredSettings) []SeatConfig {
 			if seats[i].StancePrompt == "" {
 				seats[i].StancePrompt = st.Prompt
 			}
+		} else if seats[i].StanceID != "auto" {
+			st := CognitiveStances["first_principles"]
+			if seats[i].StanceName == "" {
+				seats[i].StanceName = st.Name
+			}
+			if seats[i].StancePrompt == "" {
+				seats[i].StancePrompt = st.Prompt
+			}
 		}
 		if seats[i].Temperature <= 0 {
 			seats[i].Temperature = 0.6
@@ -274,25 +323,22 @@ func prepareSeats(req DeliberationRequest, snap StoredSettings) []SeatConfig {
 		rbOrder := []string{"blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"}
 		for i := range seats {
 			rk := rbOrder[i%len(rbOrder)]
+			st := CognitiveStances[rk]
 			seats[i].StanceID = rk
-			seats[i].StanceName = CognitiveStances[rk].Name
-			seats[i].StancePrompt = CognitiveStances[rk].Prompt
+			seats[i].StanceName = st.Name
+			seats[i].StancePrompt = st.Prompt
 		}
 	}
 	return seats
 }
 
-func simulateStreaming(txt string, onChunk func(string)) {
+func simulateStream(text string, onChunk func(string)) {
 	if onChunk == nil {
 		return
 	}
-	runes := []rune(txt)
-	step := 26
-	for i := 0; i < len(runes); i += step {
-		end := i + step
-		if end > len(runes) {
-			end = len(runes)
-		}
+	runes := []rune(text)
+	for i := 0; i < len(runes); i += 32 {
+		end := min(len(runes), i+32)
 		onChunk(string(runes[i:end]))
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -301,7 +347,8 @@ func simulateStreaming(txt string, onChunk func(string)) {
 func executeTurn(
 	ctx context.Context,
 	ep ResolvedEndpoint,
-	seatID, seatName, phaseLabel, sysPrompt, usrPrompt string,
+	seatID, seatName, phaseLabel string,
+	sysPrompt, usrPrompt string,
 	temp float64,
 	maxTokens int,
 	demoFn func() string,
@@ -310,40 +357,43 @@ func executeTurn(
 	staggerIdx int,
 	bridge *BridgeHub,
 	relay *ManualRelayBroker,
-	annotateFallback bool,
 ) LLMResult {
+	// 1. Explicit offline Sandbox Demo mode
 	if ep.Provider == "demo" {
 		t0 := time.Now()
-		demoTxt := demoFn()
-		time.Sleep(time.Duration(70*staggerIdx) * time.Millisecond)
-		simulateStreaming(demoTxt, onChunk)
+		txt := demoFn()
+		time.Sleep(time.Duration(60*staggerIdx) * time.Millisecond)
+		simulateStream(txt, onChunk)
 		return LLMResult{
-			Content:   demoTxt,
+			Content:   txt,
 			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Tokens:    maxInt(1, len(demoTxt)/3),
+			Tokens:    maxInt(1, len(txt)/2),
 		}
 	}
 
+	// 2. Interactive manual clipboard relay mode
 	if ep.Provider == "manual_relay" {
 		t0 := time.Now()
 		if relay == nil {
-			dt := demoFn()
-			return LLMResult{Content: dt, Tokens: len(dt) / 3}
+			txt := demoFn()
+			return LLMResult{Content: txt, Tokens: maxInt(1, len(txt)/2)}
 		}
 		combined := usrPrompt
 		if sysPrompt != "" {
-			combined = "【系统角色与规则】\n" + sysPrompt + "\n\n" + usrPrompt
+			combined = "【角色与要求】\n" + sysPrompt + "\n\n" + usrPrompt
 		}
 		rid, meta := relay.Create(phaseLabel, seatID, seatName, firstNonEmpty(ep.Model, seatName), combined)
 		emit(map[string]any{"type": "manual_relay_needed", "relay": meta})
-		pasted, useFallback := relay.Wait(ctx, rid)
+		pasted, useFb := relay.Wait(ctx, rid)
 		emit(map[string]any{"type": "manual_relay_done", "relay_id": rid})
-
+		if ctx.Err() != nil {
+			return LLMResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: ctx.Err().Error()}
+		}
 		finalTxt := pasted
-		if useFallback || strings.TrimSpace(finalTxt) == "" {
+		if useFb || strings.TrimSpace(finalTxt) == "" {
 			finalTxt = demoFn()
 		}
-		simulateStreaming(finalTxt, onChunk)
+		simulateStream(finalTxt, onChunk)
 		return LLMResult{
 			Content:   finalTxt,
 			LatencyMs: int(time.Since(t0).Milliseconds()),
@@ -351,16 +401,24 @@ func executeTurn(
 		}
 	}
 
+	// 3. LIVE model execution — NEVER substitute fake demo simulator text on error or cancel!
+	if ctx.Err() != nil {
+		return LLMResult{Error: ctx.Err().Error()}
+	}
 	res := CallLiveModel(ctx, ep, sysPrompt, usrPrompt, temp, maxTokens, onChunk, bridge)
-	if res.Error != "" || strings.TrimSpace(res.Content) == "" {
-		fb := demoFn()
-		if annotateFallback {
-			fb = fmt.Sprintf("> *(注：`%s` 调用返回异常 `%s`，已启用本地应急推演兜底)*\n\n%s", ep.Provider, res.Error, fb)
-		}
-		if onChunk != nil {
-			onChunk(fb)
-		}
-		res.Content = fb
+	if (res.Error != "" || strings.TrimSpace(res.Content) == "") && ctx.Err() == nil && res.LatencyMs < 60000 {
+		// One clean transient retry if the failure was quick and context is still active.
+		retryRes := CallLiveModel(ctx, ep, sysPrompt, usrPrompt, temp, maxTokens, onChunk, bridge)
+		retryRes.LatencyMs += res.LatencyMs
+		res = retryRes
+	}
+	if ctx.Err() != nil {
+		res.Error = ctx.Err().Error()
+		res.Content = ""
+		return res
+	}
+	if res.Error == "" && strings.TrimSpace(res.Content) == "" {
+		res.Error = "模型返回为空，未生成有效内容"
 	}
 	return res
 }
@@ -379,7 +437,7 @@ func RunDeliberation(
 		req.Mode = "deep_debate"
 	}
 	if req.RebuttalRounds < 1 || req.RebuttalRounds > 3 {
-		req.RebuttalRounds = 2
+		req.RebuttalRounds = 1
 	}
 
 	snap := storage.EffectiveSettingsSnapshot()
@@ -407,12 +465,13 @@ func RunDeliberation(
 		if r := []rune(prevSyn); len(r) > 1500 {
 			prevSyn = string(r[:1500])
 		}
-		lineage := fmt.Sprintf("【前序决策背景】原命题：%s\n前序最优裁决摘要：\n%s\n\n【本轮新增约束】：%s",
+		lineage := fmt.Sprintf("【前序讨论背景】原问题：%s\n前序结论摘要：\n%s\n\n【本轮新增条件/追问】：%s",
 			asString(priorSession["question"]), prevSyn, req.Question)
 		effCtx = strings.TrimSpace(lineage + "\n" + effCtx)
 	}
 
-	seats, rolesAutoAssigned := AutoAssignSeatRoles(ctx, seats, req.Question, effCtx, req.Mode, endpoints, bridge, req.AutoAssignRoles)
+	// Apply fast rule-based roles immediately so session_init can stream right away with zero blank wait.
+	seats, rolesAutoAssigned := applyRuleBasedSeatRoles(seats, req.Question, effCtx, req.Mode, req.AutoAssignRoles)
 
 	sess := storage.CreateSession(req.Question, effCtx, req.Mode, anyLive, seats, req.ParentSessionID)
 	sessionID := asString(sess["session_id"])
@@ -448,16 +507,49 @@ func RunDeliberation(
 		emit(ev)
 	}
 
+	abortIfCanceled := func() bool {
+		if ctx.Err() == nil {
+			return false
+		}
+		sess["status"] = "cancelled"
+		sess["metrics"] = map[string]any{
+			"duration_sec": math.Round(time.Since(tStart).Seconds()*100) / 100,
+		}
+		storage.SaveSession(sess)
+		safeEmit(map[string]any{
+			"type":       "session_aborted",
+			"session_id": sessionID,
+			"reason":     "讨论已手动停止或连接中断",
+		})
+		return true
+	}
+
 	safeEmit(map[string]any{
 		"type": "session_init", "session_id": sessionID, "live_mode": anyLive,
 		"mode": req.Mode, "rebuttal_rounds": rebRounds, "phases": phases, "seats": seats,
 		"roles_auto_assigned": rolesAutoAssigned,
 	})
-	if rolesAutoAssigned {
+
+	// Optional fast live coordinator upgrade AFTER session_init so UI responds instantaneously.
+	if rolesAutoAssigned && req.Mode != "red_blue" && anyLive && pickCoordinatorEndpoint(seats, endpoints) != nil {
 		safeEmit(map[string]any{
-			"type":  "roles_assigned",
-			"seats": seats,
+			"type":     "phase_start",
+			"phase":    "assign_roles",
+			"title":    "准备中 · 自动分配讨论视角",
+			"subtitle": "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…",
 		})
+		seats = refineSeatRolesWithCoordinator(ctx, seats, req.Question, effCtx, endpoints, bridge)
+		for i := range seats {
+			aliasToSeat[seats[i].Alias] = seats[i]
+		}
+		sess["seats"] = seats
+		storage.SaveSession(sess)
+	}
+	if rolesAutoAssigned {
+		safeEmit(map[string]any{"type": "roles_assigned", "seats": seats})
+	}
+	if abortIfCanceled() {
+		return sessionID
 	}
 
 	totalTokens := 0
@@ -467,8 +559,8 @@ func RunDeliberation(
 	// PHASE 1: INDEPENDENT PROPOSALS
 	safeEmit(map[string]any{
 		"type": "phase_start", "phase": "propose",
-		"title":    "阶段一 · 独立盲评立论",
-		"subtitle": "各席位模型在互不可见的隔离状态下并行推导初始方案，杜绝锚定偏见。",
+		"title":    "阶段一 · 独立发表观点",
+		"subtitle": "各位 AI 互不可见、独立作答，避免互相跟风。",
 	})
 
 	proposalsMap := map[string]map[string]any{}
@@ -478,21 +570,25 @@ func RunDeliberation(
 		wg1.Add(1)
 		go func(idx int, st SeatConfig) {
 			defer wg1.Done()
-			sysP := fmt.Sprintf("你是枢机多模型决策议事厅的席位成员。你的认知透镜是【%s】。\n%s\n请针对用户的重大决策或判断问题，独立给出结构清晰、论据扎实、直指核心矛盾的立论方案（使用中文 Markdown，450-700字）。", st.StanceName, st.StancePrompt)
-			usrP := "【决策核心命题】\n" + req.Question
+			sysP := fmt.Sprintf(
+				"你是一位参与多 AI 讨论的顾问，本次你负责从【%s】的角度帮用户分析问题。\n%s\n%s\n请用中文 Markdown 输出 350–600 字的独立建议：先一句话亮明你的核心判断，再结合用户给出的具体条件讲清理由、关键风险和眼下能做的事。不要客套，不要照搬题目废话。",
+				st.StanceName, st.StancePrompt, plainStyleRule,
+			)
+			usrP := "【用户的问题】\n" + req.Question
 			if effCtx != "" {
-				usrP += "\n\n【已知背景与约束条件】\n" + effCtx
+				usrP += "\n\n【用户的具体背景与限制条件】\n" + effCtx
 			}
 			res := executeTurn(
-				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段一 · 独立立论",
-				sysP, usrP, st.Temperature, 1800,
+				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段一 · 独立观点",
+				sysP, usrP, st.Temperature, 4096,
 				func() string { return GenerateDemoProposal(req.Question, effCtx, st) },
 				safeEmit,
 				func(delta string) {
 					safeEmit(map[string]any{"type": "seat_stream", "phase": "propose", "seat_id": st.SeatID, "delta": delta})
 				},
-				idx, bridge, relay, true,
+				idx, bridge, relay,
 			)
+			failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
 			cleaned, reason := StripReasoningBlocks(res.Content)
 			if cleaned == "" {
 				cleaned = res.Content
@@ -502,6 +598,7 @@ func RunDeliberation(
 				"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
 				"content": cleaned, "reasoning": firstNonEmpty(res.Reasoning, reason),
 				"latency_ms": res.LatencyMs, "tokens": res.Tokens, "routed_note": st.RoutedNote,
+				"failed": failed, "error": res.Error,
 			}
 			p1Mu.Lock()
 			proposalsMap[st.SeatID] = rec
@@ -514,51 +611,128 @@ func RunDeliberation(
 	wg1.Wait()
 
 	var proposalsList []any
+	var healthySeats []SeatConfig
+	var healthyAliases []string
+	var failedNotes []string
 	for _, s := range seats {
 		if p, ok := proposalsMap[s.SeatID]; ok {
 			proposalsList = append(proposalsList, p)
+			isFailed, _ := p["failed"].(bool)
+			if !isFailed && strings.TrimSpace(asString(p["content"])) != "" {
+				healthySeats = append(healthySeats, s)
+				healthyAliases = append(healthyAliases, s.Alias)
+			} else {
+				failedNotes = append(failedNotes, fmt.Sprintf("- **%s**（%s）：`%s`", s.DisplayName, s.EffectiveModel, firstNonEmpty(asString(p["error"]), "未返回内容")))
+			}
 		}
 	}
+	sort.Strings(healthyAliases)
 	sess["proposals"] = proposalsList
 	storage.SaveSession(sess)
 
-	// PHASE 2: BLIND PEER CRITIQUE
+	if abortIfCanceled() {
+		return sessionID
+	}
+
+	// Graceful handling if fewer than 2 seats succeeded in Phase 1 (never inject fake demo prose in live mode!)
+	if len(healthyAliases) == 0 {
+		errBody := "### 本次讨论未能完成\n\n所有参会模型在第一阶段均调用失败，系统已停止后续步骤（不会用模拟内容冒充真实回答）：\n\n" +
+			strings.Join(failedNotes, "\n") +
+			"\n\n请前往「模型与连接设置」点击对应模型旁的「测试」排查登录状态、路径或 API 配额后重试。"
+		synRec := map[string]any{
+			"arbiter_name": "系统诊断提示", "provider": "error", "model": "",
+			"content": errBody, "latency_ms": 0, "tokens": 0, "failed": true,
+		}
+		dur := math.Round(time.Since(tStart).Seconds()*100) / 100
+		metrics := map[string]any{"total_tokens": totalTokens, "total_calls": totalCalls, "duration_sec": dur, "convergence_curve": convergenceCurve}
+		sess["synthesis"] = synRec
+		sess["status"] = "error"
+		sess["metrics"] = metrics
+		storage.SaveSession(sess)
+		safeEmit(map[string]any{"type": "synthesis_ready", "synthesis": synRec})
+		safeEmit(map[string]any{"type": "session_complete", "session_id": sessionID, "metrics": metrics, "consensus_index": 0, "kendalls_w": 0})
+		return sessionID
+	}
+
+	if len(healthyAliases) == 1 {
+		onlySeat := healthySeats[0]
+		onlyProp := asString(proposalsMap[onlySeat.SeatID]["content"])
+		note := fmt.Sprintf(
+			"> **提示**：本次仅有 **%s** 成功返回有效观点，其余席位调用失败，因此跳过了互相挑刺与投票阶段，直接呈现该模型的真实建议：\n>\n%s\n\n---\n\n%s",
+			onlySeat.DisplayName, strings.Join(failedNotes, "\n"), onlyProp,
+		)
+		synRec := map[string]any{
+			"arbiter_name": fmt.Sprintf("单席真实结论（%s）", onlySeat.DisplayName),
+			"provider":     onlySeat.EffectiveProvider, "model": onlySeat.EffectiveModel,
+			"content": note, "latency_ms": 0, "tokens": 0,
+		}
+		dur := math.Round(time.Since(tStart).Seconds()*100) / 100
+		metrics := map[string]any{"total_tokens": totalTokens, "total_calls": totalCalls, "duration_sec": dur, "convergence_curve": convergenceCurve}
+		sess["synthesis"] = synRec
+		sess["status"] = "completed"
+		sess["metrics"] = metrics
+		storage.SaveSession(sess)
+		safeEmit(map[string]any{"type": "synthesis_ready", "synthesis": synRec})
+		safeEmit(map[string]any{"type": "session_complete", "session_id": sessionID, "metrics": metrics, "consensus_index": 100, "kendalls_w": 1.0})
+		return sessionID
+	}
+
+	// PHASE 2: BLIND PEER CRITIQUE (only over healthy seats)
 	safeEmit(map[string]any{
 		"type": "phase_start", "phase": "critique",
-		"title":    "阶段二 · 匿名交叉质询与多维盲评",
-		"subtitle": "屏蔽全部模型署名（随机代号 Alpha/Beta/Gamma/Delta），四维严苛互评并狙击盲点。",
+		"title":    "阶段二 · 匿名互评与挑刺",
+		"subtitle": "隐去模型名字（代号 Alpha/Beta/Gamma），互相找出盲点、不现实的前提并打分排序。",
+		"seats":    healthySeats,
 	})
 
 	var bundleParts []string
-	for _, a := range orderedAliases {
+	for _, a := range healthyAliases {
 		st := aliasToSeat[a]
-		bundleParts = append(bundleParts, fmt.Sprintf("## 匿名方案 %s\n\n%s", a, asString(proposalsMap[st.SeatID]["content"])))
+		bundleParts = append(bundleParts, fmt.Sprintf("## 方案 %s\n\n%s", a, asString(proposalsMap[st.SeatID]["content"])))
 	}
 	anonBundle := strings.Join(bundleParts, "\n\n---\n\n")
 
 	var reviewsList []map[string]any
 	var p2Mu sync.Mutex
 	var wg2 sync.WaitGroup
-	for i, seat := range seats {
+	for i, seat := range healthySeats {
 		wg2.Add(1)
 		go func(idx int, st SeatConfig) {
 			defer wg2.Done()
-			sysP := fmt.Sprintf("你是匿名同行评审委员，秉持【%s】视角铁面无私审查各匿名方案，输出 JSON。", st.StanceName)
-			usrP := fmt.Sprintf("【原始决策问题】\n%s\n\n【待盲评匿名方案】\n%s\n\n请对全部方案（%s）打分（logic/feasibility/risk_control/insight 1-10分）并排序，输出 JSON `{\"evaluations\":[{\"alias\":\"Alpha\",\"scores\":{\"logic\":8.5,\"feasibility\":8.0,\"risk_control\":8.0,\"insight\":8.5},\"merit\":\"...\",\"flaw\":\"...\"}],\"ranking\":[\"Alpha\",...]}`。",
-				req.Question, anonBundle, strings.Join(orderedAliases, ", "))
+			sysP := fmt.Sprintf(
+				"你是一位实话实说的匿名评审，从【%s】角度审阅所有方案。\n%s\n请用大白话直指每个方案最实在的优点和最要命的漏洞或盲区，并客观打分排序（不要因为某个方案像你刚才的写法就偏心排第一，如果其他方案整体更扎实或更切中要害，请大方排在前面），仅输出严格 JSON。",
+				st.StanceName, plainStyleRule,
+			)
+			usrP := fmt.Sprintf(
+				"【用户问题】\n%s\n%s【待评审的匿名方案】\n%s\n\n请对全部方案（%s）按 1-10 分打分（logic 逻辑、feasibility 可行性、risk_control 风险把控、insight 洞察）并从高到低排序，输出严格 JSON：\n```json\n{\"evaluations\":[{\"alias\":\"Alpha\",\"scores\":{\"logic\":8.5,\"feasibility\":8.0,\"risk_control\":8.0,\"insight\":8.5},\"merit\":\"用一两句大白话说清最实在的优点\",\"flaw\":\"用一两句大白话直指最关键的盲点或脱离实际之处\"}],\"ranking\":[\"%s\"]}\n```",
+				req.Question,
+				func() string {
+					if effCtx != "" {
+						return "\n【用户背景】\n" + effCtx + "\n\n"
+					}
+					return "\n"
+				}(),
+				anonBundle, strings.Join(healthyAliases, ", "), strings.Join(healthyAliases, "\",\""),
+			)
 
 			res := executeTurn(
-				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段二 · 匿名交叉质询",
-				sysP, usrP, 0.3, 1500,
-				func() string { return GenerateDemoPeerReview(st, st.Alias, orderedAliases, sessionID) },
-				safeEmit, nil, idx, bridge, relay, false,
+				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段二 · 匿名互评",
+				sysP, usrP, 0.3, 4096,
+				func() string { return GenerateDemoPeerReview(st, st.Alias, healthyAliases, sessionID) },
+				safeEmit, nil, idx, bridge, relay,
 			)
-			critiques, ranking := ParsePeerReviewOutput(res.Content, orderedAliases)
+			failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
+			var critiques []PeerTargetCritique
+			var ranking []string
+			if !failed {
+				critiques, ranking = ParsePeerReviewOutput(res.Content, healthyAliases)
+			}
 			rec := map[string]any{
 				"reviewer_seat_id": st.SeatID, "reviewer_name": st.DisplayName,
 				"reviewer_model": st.EffectiveModel, "reviewer_stance": st.StanceName,
 				"critiques": critiques, "ranking": ranking,
 				"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+				"failed": failed, "error": res.Error,
 			}
 			p2Mu.Lock()
 			reviewsList = append(reviewsList, rec)
@@ -574,7 +748,13 @@ func RunDeliberation(
 	var initRankings [][]string
 	var initCmaps []map[string]CriteriaScores
 	for _, r := range reviewsList {
+		if isFailed, _ := r["failed"].(bool); isFailed {
+			continue
+		}
 		rk, _ := r["ranking"].([]string)
+		if len(rk) == 0 {
+			continue
+		}
 		initRankings = append(initRankings, rk)
 		cm := map[string]CriteriaScores{}
 		if crits, ok := r["critiques"].([]PeerTargetCritique); ok {
@@ -584,7 +764,7 @@ func RunDeliberation(
 		}
 		initCmaps = append(initCmaps, cm)
 	}
-	initialSB := ComputeConsensusScoreboard(orderedAliases, aliasToSeat, initRankings, initCmaps)
+	initialSB := ComputeConsensusScoreboard(healthyAliases, aliasToSeat, initRankings, initCmaps)
 	sess["initial_scoreboard"] = initialSB
 	convergenceCurve = append(convergenceCurve, map[string]any{
 		"stage": "盲评初筛", "consensus_index": initialSB.ConsensusIndex, "kendalls_w": initialSB.KendallsW,
@@ -592,27 +772,36 @@ func RunDeliberation(
 	storage.SaveSession(sess)
 	safeEmit(map[string]any{"type": "scoreboard_update", "stage": "initial", "scoreboard": initialSB})
 
+	if abortIfCanceled() {
+		return sessionID
+	}
+
 	latestByAlias := map[string]string{}
-	for _, a := range orderedAliases {
+	for _, a := range healthyAliases {
 		latestByAlias[a] = asString(proposalsMap[aliasToSeat[a].SeatID]["content"])
 	}
 	finalSB := initialSB
+	var rebuttalHighlights []string
 
-	// PHASE 3 & 4: REBUTTAL & FINAL BORDA VOTE
+	// PHASE 3 & 4: REBUTTAL & FINAL VOTE
 	if req.Mode != "fast_council" {
 		safeEmit(map[string]any{
 			"type": "phase_start", "phase": "rebuttal",
-			"title":    fmt.Sprintf("阶段三 · 多轮思想交锋与修正演进（共 %d 轮）", rebRounds),
-			"subtitle": "各席位直面同行尖锐质询，进行针对性反驳（DEFEND）、互补融合（INTEGRATE）或路径修正（PIVOT）。",
+			"title":    fmt.Sprintf("阶段三 · 正面回应与观点修正（共 %d 轮）", rebRounds),
+			"subtitle": "各位 AI 直面其他人的批评：不同意的直接反驳，对方说中要害的坦诚吸收并完善自己的建议。",
+			"seats":    healthySeats,
 		})
 
 		critiquesForAlias := map[string][]string{}
 		for _, rev := range reviewsList {
+			if isFailed, _ := rev["failed"].(bool); isFailed {
+				continue
+			}
 			if crits, ok := rev["critiques"].([]PeerTargetCritique); ok {
 				for _, c := range crits {
 					if c.Flaw != "" {
 						critiquesForAlias[c.TargetAlias] = append(critiquesForAlias[c.TargetAlias],
-							fmt.Sprintf("- 评审质询：%s（肯定亮点：%s）", c.Flaw, c.Merit))
+							fmt.Sprintf("- 批评：%s（认可优点：%s）", c.Flaw, c.Merit))
 					}
 				}
 			}
@@ -620,47 +809,84 @@ func RunDeliberation(
 
 		var allRebRounds []any
 		for rNum := 1; rNum <= rebRounds; rNum++ {
-			safeEmit(map[string]any{"type": "rebuttal_round_start", "round_num": rNum})
+			if abortIfCanceled() {
+				return sessionID
+			}
+			safeEmit(map[string]any{"type": "rebuttal_round_start", "round_num": rNum, "seats": healthySeats})
 			var snapParts []string
-			for _, a := range orderedAliases {
-				snapParts = append(snapParts, fmt.Sprintf("### 方案 %s 当前版本\n%s", a, latestByAlias[a]))
+			for _, a := range healthyAliases {
+				snapParts = append(snapParts, fmt.Sprintf("### 方案 %s 当前观点\n%s", a, latestByAlias[a]))
 			}
 			arenaSnap := strings.Join(snapParts, "\n\n---\n\n")
 
 			var roundTurns []map[string]any
 			var rMu sync.Mutex
 			var wgR sync.WaitGroup
-			for i, seat := range seats {
+			for i, seat := range healthySeats {
 				wgR.Add(1)
 				go func(idx int, st SeatConfig, roundIdx int) {
 					defer wgR.Done()
 					flaws := strings.Join(critiquesForAlias[st.Alias], "\n")
-					sysP := fmt.Sprintf("你是方案 %s 的作者（视角：%s）。严禁无原则迎合！对不合理质疑请 DEFEND 反驳，对确凿盲点请 INTEGRATE/PIVOT 升级方案，输出 JSON。", st.Alias, st.StanceName)
-					usrP := fmt.Sprintf("【命题】\n%s\n\n【全场快照】\n%s\n\n【针对方案 %s 的质询】\n%s\n\n请按 JSON 输出：`{\"stance_action\":\"INTEGRATE\",\"key_rebuttal\":\"...\",\"concessions\":\"...\",\"refined_proposal\":\"...\",\"confidence\":88}`",
-						req.Question, arenaSnap, st.Alias, flaws)
+					if flaws == "" {
+						flaws = "- 暂无特定质疑，请结合其他方案补充完善你的建议。"
+					}
+					sysP := fmt.Sprintf(
+						"你是方案 %s 的作者（负责角度：%s）。不要盲目附和别人！对方没看懂或说得不对的地方请直接反驳（DEFEND）；如果别人确实指出了你的盲区或有更好的思路，请坦诚吸收并修改你的建议（INTEGRATE 或 PIVOT）。\n%s\n请输出严格 JSON。",
+						st.Alias, st.StanceName, plainStyleRule,
+					)
+					usrP := fmt.Sprintf(
+						"【用户问题】\n%s\n%s【当前各方观点】\n%s\n\n【其他人对你（方案 %s）的批评】\n%s\n\n请按严格 JSON 输出你的回应与修正版建议（stance_action 仅限 DEFEND / INTEGRATE / PIVOT，refined_proposal 用平实中文写 250–400 字）：\n```json\n{\"stance_action\":\"INTEGRATE\",\"key_rebuttal\":\"你坚持的核心判断或对不合理质疑的反驳（60-120字）\",\"concessions\":\"你认同并吸收的其他人观点（60-120字）\",\"refined_proposal\":\"修正后的完整核心建议（Markdown）\",\"confidence\":85}\n```",
+						req.Question,
+						func() string {
+							if effCtx != "" {
+								return "\n【用户背景】\n" + effCtx + "\n\n"
+							}
+							return "\n"
+						}(),
+						arenaSnap, st.Alias, flaws,
+					)
 
 					res := executeTurn(
 						ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName,
-						fmt.Sprintf("阶段三 · 第 %d 轮交锋反驳", roundIdx),
-						sysP, usrP, 0.5, 1600,
+						fmt.Sprintf("阶段三 · 第 %d 轮交锋", roundIdx),
+						sysP, usrP, 0.5, 4096,
 						func() string { return GenerateDemoRebuttal(req.Question, effCtx, st, st.Alias, roundIdx) },
 						safeEmit,
 						func(delta string) {
 							safeEmit(map[string]any{"type": "seat_stream", "phase": fmt.Sprintf("rebuttal_%d", roundIdx), "seat_id": st.SeatID, "delta": delta})
 						},
-						idx, bridge, relay, false,
+						idx, bridge, relay,
 					)
-					parsed := ParseRebuttalOutput(res.Content)
-					tRec := map[string]any{
-						"round_num": roundIdx, "seat_id": st.SeatID, "seat_name": st.DisplayName,
-						"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
-						"stance_action": parsed.StanceAction, "key_rebuttal": parsed.KeyRebuttal,
-						"concessions": parsed.Concessions, "refined_proposal": parsed.RefinedProposal,
-						"confidence": parsed.Confidence, "latency_ms": res.LatencyMs, "tokens": res.Tokens,
+					failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
+					var tRec map[string]any
+					if failed {
+						tRec = map[string]any{
+							"round_num": roundIdx, "seat_id": st.SeatID, "seat_name": st.DisplayName,
+							"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
+							"stance_action": "ERROR", "key_rebuttal": "", "concessions": "",
+							"refined_proposal": "", "confidence": 0,
+							"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+							"failed": true, "error": res.Error,
+						}
+					} else {
+						parsed := ParseRebuttalOutput(res.Content)
+						tRec = map[string]any{
+							"round_num": roundIdx, "seat_id": st.SeatID, "seat_name": st.DisplayName,
+							"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
+							"stance_action": parsed.StanceAction, "key_rebuttal": parsed.KeyRebuttal,
+							"concessions": parsed.Concessions, "refined_proposal": parsed.RefinedProposal,
+							"confidence": parsed.Confidence, "latency_ms": res.LatencyMs, "tokens": res.Tokens,
+							"failed": false, "error": "",
+						}
 					}
 					rMu.Lock()
 					roundTurns = append(roundTurns, tRec)
-					latestByAlias[st.Alias] = parsed.RefinedProposal
+					if !failed && strings.TrimSpace(asString(tRec["refined_proposal"])) != "" {
+						latestByAlias[st.Alias] = asString(tRec["refined_proposal"])
+						if kr := asString(tRec["key_rebuttal"]); kr != "" {
+							rebuttalHighlights = append(rebuttalHighlights, fmt.Sprintf("- %s（%s·%s）：反驳/坚持「%s」；吸收「%s」", st.DisplayName, st.Alias, asString(tRec["stance_action"]), kr, asString(tRec["concessions"])))
+						}
+					}
 					totalTokens += res.Tokens
 					totalCalls++
 					rMu.Unlock()
@@ -670,8 +896,13 @@ func RunDeliberation(
 			wgR.Wait()
 
 			sumConf := 0
+			validCnt := 0
 			intCnt := 0
 			for _, t := range roundTurns {
+				if isFailed, _ := t["failed"].(bool); isFailed {
+					continue
+				}
+				validCnt++
 				c, _ := t["confidence"].(int)
 				sumConf += c
 				act := asString(t["stance_action"])
@@ -679,8 +910,8 @@ func RunDeliberation(
 					intCnt++
 				}
 			}
-			avgConf := sumConf / maxInt(1, len(roundTurns))
-			intRatio := float64(intCnt) / float64(maxInt(1, len(roundTurns)))
+			avgConf := sumConf / maxInt(1, validCnt)
+			intRatio := float64(intCnt) / float64(maxInt(1, validCnt))
 			estConv := int(math.Min(96, math.Round(float64(initialSB.ConsensusIndex)*0.5+float64(avgConf)*0.3+intRatio*25)))
 			allRebRounds = append(allRebRounds, map[string]any{"round_num": rNum, "turns": roundTurns, "avg_confidence": avgConf})
 			convergenceCurve = append(convergenceCurve, map[string]any{
@@ -690,16 +921,21 @@ func RunDeliberation(
 			storage.SaveSession(sess)
 		}
 
-		// PHASE 4: FINAL BORDA VOTE
+		if abortIfCanceled() {
+			return sessionID
+		}
+
+		// PHASE 4: FINAL VOTE
 		safeEmit(map[string]any{
 			"type": "phase_start", "phase": "vote",
-			"title":    "阶段四 · 博达计数（Borda Count）与终局共识表决",
-			"subtitle": "基于演进后的终版匿名方案，全体席位投出最终排序票，解算 Kendall's W 协同系数。",
+			"title":    "阶段四 · 终局排序投票",
+			"subtitle": "看完修正后的最终方案，各位 AI 投出最终排序票并注明最需注意的前提。",
+			"seats":    healthySeats,
 		})
 
 		var finParts []string
-		for _, a := range orderedAliases {
-			finParts = append(finParts, fmt.Sprintf("## 演进终版方案 %s\n\n%s", a, latestByAlias[a]))
+		for _, a := range healthyAliases {
+			finParts = append(finParts, fmt.Sprintf("## 终版方案 %s\n\n%s", a, latestByAlias[a]))
 		}
 		finBundle := strings.Join(finParts, "\n\n---\n\n")
 		var prefOrder []string
@@ -707,32 +943,47 @@ func RunDeliberation(
 			prefOrder = append(prefOrder, row.Alias)
 		}
 		if len(prefOrder) == 0 {
-			prefOrder = orderedAliases
+			prefOrder = healthyAliases
 		}
 
 		var votesList []map[string]any
 		var vMu sync.Mutex
 		var wgV sync.WaitGroup
-		for i, seat := range seats {
+		for i, seat := range healthySeats {
 			wgV.Add(1)
 			go func(idx int, st SeatConfig) {
 				defer wgV.Done()
-				sysP := fmt.Sprintf("你是枢机议事厅最终表决委员（视角：%s），对演进后的终版方案投出 Borda 排序票，输出 JSON。", st.StanceName)
-				usrP := fmt.Sprintf("【命题】\n%s\n\n【终版匿名方案】\n%s\n\n请输出 JSON：`{\"ranking\":[\"Alpha\",...],\"scores\":{\"Alpha\":{\"logic\":9,\"feasibility\":9,\"risk_control\":9,\"insight\":9}},\"endorsed_alias\":\"Alpha\",\"rationale\":\"...\",\"caveat\":\"...\"}`",
-					req.Question, finBundle)
+				sysP := fmt.Sprintf("你是参与最终投票的评委（角度：%s）。抛开偏见，从最能帮到用户的角度对终版方案打分排序（不要因为某个方案像自己的写法就偏心排第一，谁最全面落地就推谁），输出严格 JSON。\n%s", st.StanceName, plainStyleRule)
+				usrP := fmt.Sprintf(
+					"【用户问题】\n%s\n\n【终版匿名方案】\n%s\n\n请输出严格 JSON：\n```json\n{\"ranking\":[\"%s\"],\"scores\":{\"%s\":{\"logic\":8.8,\"feasibility\":8.8,\"risk_control\":8.5,\"insight\":8.5}},\"endorsed_alias\":\"%s\",\"rationale\":\"用一句大白话说清为什么首推它\",\"caveat\":\"采用该方案最需要注意的一个前提或提醒\"}\n```",
+					req.Question, finBundle, strings.Join(healthyAliases, "\",\""), healthyAliases[0], healthyAliases[0],
+				)
 
 				res := executeTurn(
-					ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段四 · 终局博达表决",
-					sysP, usrP, 0.25, 1200,
+					ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段四 · 终局投票",
+					sysP, usrP, 0.25, 4096,
 					func() string { return GenerateDemoFinalVote(prefOrder) },
-					safeEmit, nil, idx, bridge, relay, false,
+					safeEmit, nil, idx, bridge, relay,
 				)
-				pv := ParseFinalVoteOutput(res.Content, orderedAliases)
-				vRec := map[string]any{
-					"voter_seat_id": st.SeatID, "voter_name": st.DisplayName, "voter_model": st.EffectiveModel,
-					"ranking": pv.Ranking, "scores_by_alias": pv.ScoresByAlias,
-					"endorsed_alias": pv.EndorsedAlias, "rationale": pv.Rationale, "caveat": pv.Caveat,
-					"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+				failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
+				var vRec map[string]any
+				if failed {
+					vRec = map[string]any{
+						"voter_seat_id": st.SeatID, "voter_name": st.DisplayName, "voter_model": st.EffectiveModel,
+						"ranking": []string{}, "scores_by_alias": map[string]CriteriaScores{},
+						"endorsed_alias": "", "rationale": "", "caveat": "",
+						"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+						"failed": true, "error": res.Error,
+					}
+				} else {
+					pv := ParseFinalVoteOutput(res.Content, healthyAliases)
+					vRec = map[string]any{
+						"voter_seat_id": st.SeatID, "voter_name": st.DisplayName, "voter_model": st.EffectiveModel,
+						"ranking": pv.Ranking, "scores_by_alias": pv.ScoresByAlias,
+						"endorsed_alias": pv.EndorsedAlias, "rationale": pv.Rationale, "caveat": pv.Caveat,
+						"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+						"failed": false, "error": "",
+					}
 				}
 				vMu.Lock()
 				votesList = append(votesList, vRec)
@@ -748,7 +999,13 @@ func RunDeliberation(
 		var finRankings [][]string
 		var finCmaps []map[string]CriteriaScores
 		for _, v := range votesList {
+			if isFailed, _ := v["failed"].(bool); isFailed {
+				continue
+			}
 			rk, _ := v["ranking"].([]string)
+			if len(rk) == 0 {
+				continue
+			}
 			finRankings = append(finRankings, rk)
 			cm, _ := v["scores_by_alias"].(map[string]CriteriaScores)
 			if len(cm) == 0 {
@@ -760,72 +1017,175 @@ func RunDeliberation(
 			}
 			finCmaps = append(finCmaps, cm)
 		}
-		finalSB = ComputeConsensusScoreboard(orderedAliases, aliasToSeat, finRankings, finCmaps)
-		sess["final_scoreboard"] = finalSB
-		convergenceCurve = append(convergenceCurve, map[string]any{
-			"stage": "终局表决", "consensus_index": finalSB.ConsensusIndex, "kendalls_w": finalSB.KendallsW,
-		})
-		storage.SaveSession(sess)
-		safeEmit(map[string]any{"type": "scoreboard_update", "stage": "final", "scoreboard": finalSB})
+		if len(finRankings) > 0 {
+			finalSB = ComputeConsensusScoreboard(healthyAliases, aliasToSeat, finRankings, finCmaps)
+			sess["final_scoreboard"] = finalSB
+			convergenceCurve = append(convergenceCurve, map[string]any{
+				"stage": "终局表决", "consensus_index": finalSB.ConsensusIndex, "kendalls_w": finalSB.KendallsW,
+			})
+			storage.SaveSession(sess)
+			safeEmit(map[string]any{"type": "scoreboard_update", "stage": "final", "scoreboard": finalSB})
+		}
 	}
 
-	// PHASE 5: CHIEF ARBITER SYNTHESIS
+	if abortIfCanceled() {
+		return sessionID
+	}
+
+	// PHASE 5: FINAL SYNTHESIS
 	safeEmit(map[string]any{
 		"type": "phase_start", "phase": "synthesize",
-		"title":    "阶段五 · 首席枢机裁决官综合最优解",
-		"subtitle": "汇总全链路独立方案、盲评质询、多轮交锋得失与 Borda 共识权重，锻造《共同最优决策白皮书》。",
+		"title":    "阶段五 · 综合结论与行动建议",
+		"subtitle": "汇总各位 AI 的核心判断、真实分歧与关键风险，生成直白好读的最终建议。",
 	})
 
-	winSeat := seats[0]
+	winSeat := healthySeats[0]
 	if len(finalSB.Leaderboard) > 0 {
-		for _, s := range seats {
+		for _, s := range healthySeats {
 			if s.SeatID == finalSB.Leaderboard[0].SeatID {
 				winSeat = s
 				break
 			}
 		}
 	}
+
+	// Build candidate arbiter list (requested/winning model first, then fallback to other healthy live models).
+	type arbCandidate struct {
+		ep    ResolvedEndpoint
+		label string
+	}
+	var candidates []arbCandidate
+	seenCand := map[string]bool{}
+	addCand := func(ep ResolvedEndpoint, name string) {
+		key := ep.Provider + "|" + ep.Model + "|" + ep.Transport
+		if seenCand[key] {
+			return
+		}
+		seenCand[key] = true
+		lbl := fmt.Sprintf("综合总结（%s）", name)
+		if ep.Provider != "demo" {
+			lbl = fmt.Sprintf("综合总结（%s · %s）", name, ep.Provider)
+		}
+		candidates = append(candidates, arbCandidate{ep: ep, label: lbl})
+	}
+
 	arbProv := firstNonEmpty(req.ArbiterProvider, snap.ArbiterProvider)
 	arbModel := firstNonEmpty(req.ArbiterModel, snap.ArbiterModel)
 	if arbProv == "" || arbProv == "auto" {
-		arbProv = winSeat.Provider
-		arbModel = winSeat.Model
+		addCand(endpoints[winSeat.SeatID], winSeat.DisplayName)
+	} else {
+		addCand(ResolveEffectiveEndpoint(arbProv, arbModel, snap, 0, bridge), arbModel)
 	}
-	arbEP := ResolveEffectiveEndpoint(arbProv, arbModel, snap, 0, bridge)
-	arbLabel := fmt.Sprintf("首席枢机裁决官 (%s 综合席)", winSeat.DisplayName)
-	if arbEP.Provider != "demo" {
-		arbLabel = fmt.Sprintf("首席枢机裁决官 (%s · %s)", winSeat.DisplayName, arbEP.Provider)
+	for _, s := range healthySeats {
+		addCand(endpoints[s.SeatID], s.DisplayName)
 	}
 
 	var evolvedParts []string
-	for _, a := range orderedAliases {
+	for _, a := range healthyAliases {
 		st := aliasToSeat[a]
 		evolvedParts = append(evolvedParts, fmt.Sprintf("### 方案 %s（%s · %s）\n%s", a, st.DisplayName, st.StanceName, latestByAlias[a]))
 	}
-	arbSys := "你是『枢机 (Agora Council)』首席裁决官。请综合多模型辩论全链路论据、投票共识与风险红线，输出包含六个章节的《共同最优决策白皮书》：1.核心裁决结论 2.共同最优解完整方案 3.思想碰撞演进对比表 4.风险矩阵与红队熔断预案 5.少数派保留意见与结论反转条件 6.分阶段行动路线图。"
-	arbUsr := fmt.Sprintf("【决策命题】\n%s\n\n【共识度】%d%% (Kendall's W=%.3f)\n\n【各席位终版主张】\n%s\n\n请输出《共同最优决策白皮书》：",
-		req.Question, finalSB.ConsensusIndex, finalSB.KendallsW, strings.Join(evolvedParts, "\n\n---\n\n"))
+	var critiqueLines []string
+	for _, rev := range reviewsList {
+		if isFailed, _ := rev["failed"].(bool); isFailed {
+			continue
+		}
+		if crits, ok := rev["critiques"].([]PeerTargetCritique); ok {
+			for _, c := range crits {
+				if c.Flaw != "" {
+					critiqueLines = append(critiqueLines, fmt.Sprintf("- 评方案 %s：优点「%s」；批评「%s」", c.TargetAlias, c.Merit, c.Flaw))
+				}
+			}
+		}
+	}
+	var voteLines []string
+	if vList, ok := sess["final_votes"].([]map[string]any); ok {
+		for _, v := range vList {
+			if isFailed, _ := v["failed"].(bool); isFailed {
+				continue
+			}
+			if rat := asString(v["rationale"]); rat != "" {
+				voteLines = append(voteLines, fmt.Sprintf("- %s 首推方案 %s：%s（提醒：%s）", asString(v["voter_name"]), asString(v["endorsed_alias"]), rat, asString(v["caveat"])))
+			}
+		}
+	}
 
-	arbRes := executeTurn(
-		ctx, arbEP, "arbiter", winSeat.DisplayName, "阶段五 · 首席枢机终审裁决",
-		arbSys, arbUsr, 0.4, 2800,
-		func() string { return GenerateDemoSynthesis(req.Question, effCtx, finalSB) },
-		safeEmit,
-		func(delta string) { safeEmit(map[string]any{"type": "synthesis_stream", "delta": delta}) },
-		0, bridge, relay, true,
-	)
+	arbSys := "你是一位清醒、靠谱、说人话的决策顾问。多位 AI 刚才围绕用户的问题各自发表了观点并互相挑刺修正。请你汇总整场讨论的真实精华，给用户写一份直接好读、马上能派上用场的最终建议。\n" +
+		plainStyleRule + "\n" +
+		"要求：\n" +
+		"- 必须完全基于前面几位 AI 的真实讨论和用户给出的具体条件来写，严禁编造前面没提过的数据或套用空洞模板。\n" +
+		"- 请严格用以下五个 Markdown 三级标题组织内容（全文控制在 700–1200 字，简洁有力）：\n" +
+		"### 一、直接结论（先用 2–3 句话直接说清建议怎么选、前提是什么，不要绕弯子）\n" +
+		"### 二、核心理由与权衡（紧扣用户的具体条件算清关键账，分点说明）\n" +
+		"### 三、几位 AI 的主要分歧与互相纠偏（如实还原谁和谁观点不同、谁指出了谁的盲区）\n" +
+		"### 四、最大风险与结论反转条件（说清最容易踩的坑，以及出现什么具体信号时应该反过来选）\n" +
+		"### 五、接下来可以立刻做的事（给出 3–5 条贴合用户时间节点的具体行动清单）"
+
+	var usrBuilder strings.Builder
+	usrBuilder.WriteString("【用户的问题】\n" + req.Question + "\n\n")
+	if effCtx != "" {
+		usrBuilder.WriteString("【用户的具体背景与限制条件】\n" + effCtx + "\n\n")
+	}
+	usrBuilder.WriteString(fmt.Sprintf("【方案排序一致度】%d%%（仅反映各席对哪份草稿最完整的排序分歧，请结合各方实际结论判断真实共识）\n\n", finalSB.ConsensusIndex))
+	usrBuilder.WriteString("【各位 AI 的终版观点】\n" + strings.Join(evolvedParts, "\n\n---\n\n") + "\n\n")
+	if len(critiqueLines) > 0 {
+		usrBuilder.WriteString("【匿名互评中的关键挑刺】\n" + strings.Join(critiqueLines, "\n") + "\n\n")
+	}
+	if len(rebuttalHighlights) > 0 {
+		usrBuilder.WriteString("【交锋中各方的反驳与吸收】\n" + strings.Join(rebuttalHighlights, "\n") + "\n\n")
+	}
+	if len(voteLines) > 0 {
+		usrBuilder.WriteString("【终局投票理由与提醒】\n" + strings.Join(voteLines, "\n") + "\n\n")
+	}
+	if len(failedNotes) > 0 {
+		usrBuilder.WriteString("【注：以下模型本次调用失败未计入】\n" + strings.Join(failedNotes, "\n") + "\n\n")
+	}
+	usrBuilder.WriteString("请输出最终综合建议：")
+	arbUsr := usrBuilder.String()
+
+	var arbRes LLMResult
+	chosen := candidates[0]
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		chosen = cand
+		arbRes = executeTurn(
+			ctx, cand.ep, "arbiter", winSeat.DisplayName, "阶段五 · 综合最终建议",
+			arbSys, arbUsr, 0.4, 6144,
+			func() string { return GenerateDemoSynthesis(req.Question, effCtx, finalSB) },
+			safeEmit,
+			func(delta string) { safeEmit(map[string]any{"type": "synthesis_stream", "delta": delta}) },
+			0, bridge, relay,
+		)
+		if arbRes.Error == "" && strings.TrimSpace(arbRes.Content) != "" {
+			break
+		}
+	}
+
+	if abortIfCanceled() {
+		return sessionID
+	}
 
 	cleanSyn, synReason := StripReasoningBlocks(arbRes.Content)
 	if cleanSyn == "" {
 		cleanSyn = arbRes.Content
 	}
+	synFailed := arbRes.Error != "" || strings.TrimSpace(cleanSyn) == ""
+	if synFailed {
+		cleanSyn = fmt.Sprintf(
+			"### 最终汇总阶段调用失败\n\n汇总模型均返回异常（最后一次错误：`%s`），系统未用模板内容冒充综合结论。你可以直接查看下方各位 AI 已生成的真实观点与互评记录，或稍后重试。",
+			firstNonEmpty(arbRes.Error, "未知错误"),
+		)
+	}
 	totalTokens += arbRes.Tokens
 	totalCalls++
 
 	synRec := map[string]any{
-		"arbiter_name": arbLabel, "provider": arbEP.Provider, "model": arbEP.Model,
+		"arbiter_name": chosen.label, "provider": chosen.ep.Provider, "model": chosen.ep.Model,
 		"content": cleanSyn, "reasoning": firstNonEmpty(arbRes.Reasoning, synReason),
 		"latency_ms": arbRes.LatencyMs, "tokens": arbRes.Tokens,
+		"failed": synFailed, "error": arbRes.Error,
 	}
 	dur := math.Round(time.Since(tStart).Seconds()*100) / 100
 	metrics := map[string]any{
@@ -835,7 +1195,11 @@ func RunDeliberation(
 		"convergence_curve": convergenceCurve,
 	}
 	sess["synthesis"] = synRec
-	sess["status"] = "completed"
+	if synFailed {
+		sess["status"] = "partial_error"
+	} else {
+		sess["status"] = "completed"
+	}
 	sess["metrics"] = metrics
 	storage.SaveSession(sess)
 

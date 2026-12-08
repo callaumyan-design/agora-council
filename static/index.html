@@ -50,7 +50,7 @@
         <button id="btn-theme-toggle" type="button" class="rail-action-btn" aria-label="切换明暗主题">
           <span id="theme-toggle-label">暗色</span>
         </button>
-        <span id="app-version-tag" class="rail-version">v2.3.1</span>
+        <span id="app-version-tag" class="rail-version">v2.4.0</span>
       </div>
     </aside>
 
@@ -71,8 +71,11 @@
         </div>
 
         <div class="topbar-actions">
+          <button id="btn-stop-deliberation" type="button" class="btn-stop-delib" hidden>
+            ■ 停止讨论
+          </button>
           <div id="topbar-export-actions" class="topbar-actions" hidden>
-            <a id="link-export-md" class="btn-secondary" href="#" download>导出白皮书 (.md)</a>
+            <a id="link-export-md" class="btn-secondary" href="#" download>导出结论 (.md)</a>
             <a id="link-export-json" class="btn-secondary" href="#" download>导出 JSON</a>
           </div>
         </div>
@@ -82,28 +85,28 @@
         <!-- VIEW A: Streamlined Compose & AI Picker -->
         <section id="compose-view" aria-labelledby="main-heading">
           <div class="compose-header-compact">
-            <h1 id="main-heading">提出需要权衡的决策问题</h1>
-            <p class="compose-sub">选择参会 AI，系统自动分配互补职责并完成匿名互评与综合裁决。</p>
+            <h1 id="main-heading">提出你需要权衡的问题</h1>
+            <p class="compose-sub">选择参会 AI，系统自动分配不同视角并完成匿名互评与综合建议。</p>
           </div>
 
           <form id="deliberation-form" class="composer-sheet">
             <textarea
               id="input-question"
               class="question-textarea"
-              placeholder="输入你的核心问题或决策取舍……&#10;例如：初创团队做企业级 AI SaaS，应优先切入私有化大客户，还是坚持公有云 PLG 订阅？"
+              placeholder="输入你正在纠结的问题或取舍……&#10;例如：硕士快毕业了，目前大环境下应该继续读博还是尽快工作？或者：手里有 30 万准备两年后买房，现在怎么配置更稳妥？"
               required
             ></textarea>
 
             <!-- Collapsible Optional Context -->
             <div class="context-toggle-wrap">
               <button id="btn-toggle-context" type="button" class="link-subtle-btn">
-                ＋ 补充背景、预算或约束条件（可选）
+                ＋ 补充你的背景、预算或现实限制（强烈推荐，越具体回答越实在）
               </button>
               <div id="context-drawer" class="context-drawer" hidden>
                 <textarea
                   id="input-context"
                   class="context-textarea"
-                  placeholder="例如：核心团队 9 人、现金流 14 个月、需在 6 周内验证结果……"
+                  placeholder="例如：专业、成绩/技能现状、时间节点、预算上限、最担心踩什么坑……"
                 ></textarea>
               </div>
             </div>
@@ -166,14 +169,13 @@
                 <label id="rounds-wrapper" class="rounds-control" for="select-rounds">
                   <span>交锋</span>
                   <select id="select-rounds" class="rounds-select">
-                    <option value="1">1 轮</option>
-                    <option value="2" selected>2 轮</option>
-                    <option value="3">3 轮</option>
+                    <option value="1" selected>1 轮（推荐）</option>
+                    <option value="2">2 轮</option>
                   </select>
                 </label>
 
                 <button id="btn-start-deliberation" type="submit" class="btn-primary">
-                  <span>开始思辨</span>
+                  <span>开始讨论</span>
                 </button>
               </div>
             </div>
@@ -200,17 +202,18 @@
 
           <!-- 5-Phase Live Progress Stepper -->
           <div id="phase-stepper" class="phase-stepper"></div>
+          <div id="phase-status-note" class="phase-status-note" hidden></div>
 
           <!-- Executive Optimal Decision Dossier -->
           <article id="dossier-container" class="dossier-card" hidden>
             <div class="dossier-header">
               <div>
-                <div class="dossier-kicker">枢机裁决 · 共同最优决策白皮书</div>
-                <h3 id="dossier-arbiter-title" class="dossier-title">正在综合多方交锋生成最终最优解…</h3>
+                <div class="dossier-kicker">综合结论与行动建议</div>
+                <h3 id="dossier-arbiter-title" class="dossier-title">正在综合各位 AI 的观点与分歧…</h3>
               </div>
               <div id="dossier-kpis" class="consensus-kpis" hidden>
                 <div class="kpi-item">
-                  <span class="kpi-label">共识指数</span>
+                  <span class="kpi-label">排序一致度</span>
                   <span id="kpi-consensus-val" class="kpi-value">--%</span>
                 </div>
                 <div class="kpi-item">
@@ -226,14 +229,14 @@
           <section id="telemetry-section" class="telemetry-grid" hidden>
             <div class="telemetry-panel">
               <h3>
-                <span>博达计数 (Borda) 与四维盲评榜单</span>
+                <span>匿名互评得分排行</span>
                 <span id="scoreboard-stage-badge" class="alias-pill">盲评初筛</span>
               </h3>
               <div id="borda-leaderboard"></div>
             </div>
             <div class="telemetry-panel">
               <h3>
-                <span>多轮收敛态势 (Kendall's W)</span>
+                <span>共识收敛变化 (Kendall's W)</span>
                 <span id="consensus-status-badge" class="alias-pill">--</span>
               </h3>
               <div id="convergence-chart-box"></div>
@@ -246,27 +249,27 @@
               id="input-followup"
               type="text"
               class="followup-input"
-              placeholder="追加新约束或追问（例如：若预算砍半且必须 6 周上线，最优方案怎么调整？）"
+              placeholder="补充新情况或继续追问（例如：如果预算少一半，或者我打算两年内回国发展，结论会怎么变？）"
               required
             />
             <button id="btn-submit-followup" type="submit" class="btn-primary" style="padding: 8px 16px; font-size: 13px;">
-              追加约束再审
+              补充条件再讨论
             </button>
           </form>
 
           <!-- Detailed Phase Audit Inspector -->
           <div class="inspector-tabs" role="tablist">
             <button type="button" id="tab-propose" class="inspector-tab active" data-tab="propose">
-              1. 独立立论 (<span id="count-propose">0</span>)
+              1. 独立观点 (<span id="count-propose">0</span>)
             </button>
             <button type="button" id="tab-critique" class="inspector-tab" data-tab="critique">
-              2. 匿名交叉质询 (<span id="count-critique">0</span>)
+              2. 匿名互评与挑刺 (<span id="count-critique">0</span>)
             </button>
             <button type="button" id="tab-rebuttal" class="inspector-tab" data-tab="rebuttal">
-              3. 多轮交锋演进 (<span id="count-rebuttal">0</span>)
+              3. 正面回应与修正 (<span id="count-rebuttal">0</span>)
             </button>
             <button type="button" id="tab-vote" class="inspector-tab" data-tab="vote">
-              4. 最终排序表决 (<span id="count-vote">0</span>)
+              4. 终局投票 (<span id="count-vote">0</span>)
             </button>
           </div>
 

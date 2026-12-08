@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -503,15 +504,41 @@ func (a *AppServer) streamSSE(w http.ResponseWriter, r *http.Request, req Delibe
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	var writeMu sync.Mutex
+	writeRaw := func(frame string) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if r.Context().Err() != nil {
+			return
+		}
+		_, _ = fmt.Fprint(w, frame)
+		flusher.Flush()
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				writeRaw(": keepalive\n\n")
+			}
+		}
+	}()
+
 	RunDeliberation(r.Context(), req, a.Storage, prior, a.Bridge, a.Relay, func(ev map[string]any) {
 		b, err := json.Marshal(ev)
 		if err == nil {
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(b))
-			flusher.Flush()
+			writeRaw("data: " + string(b) + "\n\n")
 		}
 	})
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	close(doneCh)
+	writeRaw("data: [DONE]\n\n")
 }
 
 func (a *AppServer) handleDeliberateStream(w http.ResponseWriter, r *http.Request) {

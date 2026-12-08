@@ -41,7 +41,7 @@ async def test_deep_debate_full_pipeline(tmp_path):
     assert len(saved["rebuttal_rounds"]) == 2
     assert len(saved["final_votes"]) == 4
     assert saved["final_scoreboard"]["consensus_index"] > 0
-    assert "共同最优解" in saved["synthesis"]["content"]
+    assert "直接结论" in saved["synthesis"]["content"]
 
 
 @pytest.mark.asyncio
@@ -116,3 +116,45 @@ async def test_auto_assign_roles_distinct_and_domain_aware(tmp_path):
     assert all(s["stance_id"] != "auto" for s in seats)
     assert all(bool(s.get("role_reason")) for s in seats)
     assert any(ev["type"] == "roles_assigned" for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_live_failure_never_injects_demo_fallback(tmp_path, monkeypatch):
+    """When a live model fails in live mode, engine must surface honest error and never substitute demo MBA prose."""
+    from agora.providers import LLMCallResult
+
+    storage = AgoraStorage(db_path=tmp_path / "test_live_fail.db")
+    storage.update_settings({"force_demo_mode": False, "custom_base_url": "http://127.0.0.1:9/v1"})
+
+    async def _fake_stream_fail(**kwargs):
+        if kwargs.get("model") == "bad-model":
+            return LLMCallResult(content="", provider="custom", model="bad-model", latency_ms=15, error="simulated 502 error")
+        return LLMCallResult(
+            content="这是一个真实的回答，建议先核实核心条件再做决定。",
+            provider="custom",
+            model=kwargs.get("model", "good-model"),
+            latency_ms=20,
+            tokens=50,
+        )
+
+    monkeypatch.setattr("agora.engine.stream_llm_completion", _fake_stream_fail)
+
+    req = DeliberationRequest(
+        question="硕士毕业读博还是工作？",
+        mode=DeliberationMode.FAST_COUNCIL,
+        seats=[
+            SeatConfig(seat_id="s1", display_name="GoodModel", provider="custom", model="good-model", stance_id="first_principles"),
+            SeatConfig(seat_id="s2", display_name="BadModel", provider="custom", model="bad-model", stance_id="devils_advocate"),
+        ],
+    )
+    events = [ev async for ev in run_deliberation_stream(req, storage)]
+    proposals = [e["proposal"] for e in events if e["type"] == "proposal_ready"]
+    bad_prop = next(p for p in proposals if p["seat_id"] == "s2")
+    assert bad_prop["failed"] is True
+    assert "502" in bad_prop["error"]
+    assert "杠铃策略" not in bad_prop["content"]
+    assert "DRI" not in bad_prop["content"]
+
+    syn = next(e["synthesis"] for e in events if e["type"] == "synthesis_ready")
+    assert "这是一个真实的回答" in syn["content"]
+    assert "杠铃策略" not in syn["content"]

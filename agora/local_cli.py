@@ -332,11 +332,10 @@ def _build_clean_subscription_env(sub_id: str, preserve_api_env: bool = False) -
 
 def _combine_prompts(system_prompt: str, user_prompt: str) -> str:
     guard = (
-        "【纯文本决策思辨模式】本次任务仅进行逻辑分析、辩论评审或结构化裁决输出。"
-        "请勿调用任何文件修改、代码编辑或 Shell 工具，直接输出你的文字或 JSON 回答。\n\n"
+        "请直接用纯文本或要求的 JSON 回答，不要调用任何本地工具、不要读写文件或执行命令。\n\n"
     )
     if system_prompt:
-        return f"{guard}【角色与系统指令】\n{system_prompt}\n\n{user_prompt}"
+        return f"{guard}【角色与要求】\n{system_prompt}\n\n{user_prompt}"
     return f"{guard}{user_prompt}"
 
 
@@ -347,7 +346,7 @@ async def run_subscription_cli(
     user_prompt: str,
     custom_binary_path: str = "",
     on_chunk: Optional[Callable[[str], Any]] = None,
-    timeout_sec: float = 150.0,
+    timeout_sec: float = 180.0,
 ) -> Tuple[str, int, Optional[str]]:
     """
     Execute a single headless prompt against an official local subscription CLI.
@@ -558,26 +557,31 @@ async def _invoke_agy_or_gemini_cli(
     bin_name = Path(bin_path).name.lower()
     is_agy = bin_name.startswith("agy")
 
-    # Pass instruction header with -p and full body via stdin when large, or direct -p for concise prompts
-    if len(prompt) <= 6000:
-        cmd = [bin_path, "-p", prompt]
-        if is_agy:
-            cmd.extend(["--output-format", "text"])
+    if is_agy:
+        # agy ignores stdin when -p is provided; always put flags first and pass complete prompt via -p.
+        cmd = [bin_path, "--output-format", "text", "--disable-slash-commands"]
         if model:
             cmd.extend(["--model", model])
+        cmd.extend(["-p", prompt])
         rc, out, err = await _run_raw_subprocess(cmd, None, cwd, env, on_chunk, timeout_sec)
+        low_err = (err or "").lower()
+        if rc != 0 and not out.strip() and ("unknown" in low_err or "flag" in low_err or "unrecognized" in low_err):
+            cmd_fb = [bin_path]
+            if model:
+                cmd_fb.extend(["--model", model])
+            cmd_fb.extend(["-p", prompt])
+            rc, out, err = await _run_raw_subprocess(cmd_fb, None, cwd, env, on_chunk, timeout_sec)
     else:
-        cmd = [bin_path, "-p", "请根据标准输入中的完整决策议题与格式要求作答："]
-        if is_agy:
-            cmd.extend(["--output-format", "text"])
-        if model:
-            cmd.extend(["--model", model])
-        rc, out, err = await _run_raw_subprocess(cmd, prompt, cwd, env, on_chunk, timeout_sec)
-
-    if rc != 0 and "--output-format" in cmd:
-        # Fallback without --output-format
-        cmd_fb = [c for i, c in enumerate(cmd) if c != "--output-format" and (i == 0 or cmd[i - 1] != "--output-format")]
-        rc, out, err = await _run_raw_subprocess(cmd_fb, None if len(prompt) <= 6000 else prompt, cwd, env, on_chunk, timeout_sec)
+        if len(prompt) <= 6000:
+            cmd = [bin_path, "-p", prompt]
+            if model:
+                cmd.extend(["--model", model])
+            rc, out, err = await _run_raw_subprocess(cmd, None, cwd, env, on_chunk, timeout_sec)
+        else:
+            cmd = [bin_path, "-p", "请根据标准输入中的完整问题与要求作答："]
+            if model:
+                cmd.extend(["--model", model])
+            rc, out, err = await _run_raw_subprocess(cmd, prompt, cwd, env, on_chunk, timeout_sec)
 
     cleaned = out.strip()
     if rc != 0 and not cleaned:

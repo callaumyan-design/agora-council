@@ -1,4 +1,4 @@
-"""5-Phase Multi-LLM Deliberation, Blind Cross-Examination, Adversarial Rebuttal & Synthesis Engine.
+"""Multi-LLM Deliberation, Blind Cross-Examination, Rebuttal & Plain-Spoken Synthesis Engine.
 
 Supports seamless hybrid execution across:
 - Official local subscription CLIs (ChatGPT `codex`, Claude `claude`, Antigravity `agy` / `gemini`)
@@ -28,7 +28,7 @@ from .models import (
     DeliberationRequest,
     SeatConfig,
 )
-from .presets import COGNITIVE_STANCES, get_default_seats
+from .presets import COGNITIVE_STANCES, PROVIDER_CATALOG, get_default_seats
 from .providers import LLMCallResult, resolve_effective_endpoint, stream_llm_completion
 from .scoring import (
     assign_blind_aliases,
@@ -40,6 +40,12 @@ from .scoring import (
 )
 from .storage import AgoraStorage
 
+
+PLAIN_STYLE_RULE = (
+    "表达原则：用自然、平实、像资深同行面对面聊天一样的中文直说重点，紧扣用户给出的具体背景、数字与限制条件，"
+    "给出明确判断和具体做法。禁止堆砌空洞的商学院或互联网黑话（如“杠铃策略、单向门/双向门、生态位锁定、DRI、"
+    "赋能、抓手、MVP、Runway、二阶博弈”等，除非用户提问本身就是企业经营或投资话题）。"
+)
 
 CORE_AUTO_STANCES = [
     "first_principles",
@@ -66,34 +72,40 @@ def _domain_stance_order(question: str, context: str) -> Tuple[List[str], str]:
         ),
         "fin": sum(
             1
-            for kw in ("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力")
+            for kw in ("预算", "投资", "现金流", "成本", "赔率", "风险", "回报", "估值", "资本", "算力", "存款", "国债", "基金", "定投", "买房", "首付", "理财")
             if kw in blob
         ),
         "people": sum(
             1
-            for kw in ("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙")
+            for kw in ("产品", "用户", "offer", "职业", "团队", "组织", "体验", "创业", "家庭", "合伙", "硕士", "博士", "读博", "毕业", "工作", "留学", "转行", "考研", "结婚", "生活", "孩子", "教育", "学习", "跳槽", "定居")
             if kw in blob
         ),
     }
-    best = max(scores, key=lambda k: scores[k])
-    if best == "tech" and scores["tech"] > 0:
+    best = "people"
+    best_val = scores["people"]
+    for k in ("tech", "fin", "biz"):
+        if scores[k] > best_val:
+            best = k
+            best_val = scores[k]
+
+    if best == "tech":
         return (
             ["first_principles", "pragmatic_operator", "devils_advocate", "quant_risk", "long_term_strategist", "user_humanist"],
             "技术与架构议题",
         )
-    if best == "fin" and scores["fin"] > 0:
+    if best == "fin":
         return (
-            ["quant_risk", "devils_advocate", "first_principles", "long_term_strategist", "pragmatic_operator", "user_humanist"],
-            "预算与风险赔率议题",
+            ["quant_risk", "devils_advocate", "pragmatic_operator", "long_term_strategist", "first_principles", "user_humanist"],
+            "资金与风险权衡议题",
         )
-    if best == "people" and scores["people"] > 0:
+    if best == "biz":
         return (
-            ["user_humanist", "first_principles", "devils_advocate", "pragmatic_operator", "long_term_strategist", "quant_risk"],
-            "产品、组织与个人抉择议题",
+            ["long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "first_principles", "user_humanist"],
+            "商业与业务抉择议题",
         )
     return (
-        ["long_term_strategist", "devils_advocate", "pragmatic_operator", "quant_risk", "user_humanist", "first_principles"],
-        "商业战略与路径抉择议题",
+        ["first_principles", "pragmatic_operator", "devils_advocate", "long_term_strategist", "user_humanist", "quant_risk"],
+        "个人发展与现实抉择议题",
     )
 
 
@@ -104,11 +116,11 @@ def _model_preferred_stances(seat: Dict[str, Any]) -> List[str]:
     if any(k in blob for k in ("claude", "anthropic")):
         return ["devils_advocate", "user_humanist"]
     if any(k in blob for k in ("gemini", "antigravity")):
-        return ["long_term_strategist", "first_principles"]
+        return ["pragmatic_operator", "long_term_strategist"]
     if any(k in blob for k in ("codex", "chatgpt", "openai", "gpt")):
         return ["first_principles", "pragmatic_operator"]
     if any(k in blob for k in ("qwen", "kimi", "glm", "ollama")):
-        return ["pragmatic_operator", "quant_risk"]
+        return ["long_term_strategist", "quant_risk"]
     return []
 
 
@@ -126,17 +138,14 @@ def _parse_role_assignment_json(raw: str) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-async def _auto_assign_seat_roles(
+def _apply_rule_based_seat_roles(
     *,
     seats: List[Dict[str, Any]],
     question: str,
     context: str,
     mode: DeliberationMode,
-    resolved_endpoints: Dict[str, tuple],
-    bridge_hub: Optional[LocalBridgeHub],
     force_all: bool,
 ) -> Tuple[List[Dict[str, Any]], bool]:
-    """Assign distinct, complementary, domain-aware roles to each participating AI."""
     if mode == DeliberationMode.RED_BLUE:
         rb_order = ["blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"]
         for idx, s in enumerate(seats):
@@ -145,7 +154,7 @@ async def _auto_assign_seat_roles(
             s["stance_id"] = rk
             s["stance_name"] = st["name"]
             s["stance_prompt"] = st["prompt"]
-            s["role_reason"] = f"红蓝军对抗协议自动分派：{st['short']}"
+            s["role_reason"] = f"正反对抗自动分派：{st['short']}"
         return seats, True
 
     need_assign = force_all or any(s.get("stance_id", "") in ("", "auto") for s in seats)
@@ -185,68 +194,117 @@ async def _auto_assign_seat_roles(
         s["stance_prompt"] = st["prompt"]
         s["role_reason"] = f"针对{domain_label}自动匹配：{st['short']}"
 
-    # Optional fast live LLM coordinator upgrade (never blocks on manual_relay, strict 15s timeout)
-    coord_ep = None
+    return seats, True
+
+
+def _pick_coordinator_endpoint(seats: List[Dict[str, Any]], resolved_endpoints: Dict[str, tuple]) -> Optional[tuple]:
+    # Prefer fast HTTP API provider over slower local subscription CLIs when available.
+    for s in seats:
+        ep = resolved_endpoints.get(s["seat_id"])
+        if not ep or ep[0] in ("demo", "manual_relay"):
+            continue
+        if PROVIDER_CATALOG.get(ep[0], {}).get("protocol") != "subscription_cli":
+            return ep
     for s in seats:
         ep = resolved_endpoints.get(s["seat_id"])
         if ep and ep[0] not in ("demo", "manual_relay"):
-            coord_ep = ep
-            break
+            return ep
+    return None
 
-    if coord_ep is not None:
-        ep_prov, ep_model, ep_url, ep_key, _ = coord_ep
-        seat_desc = "\n".join(f"- {s['seat_id']}: {s['display_name']} ({s['model']})" for s in seats)
-        sys_p = "你是多模型决策议事厅的职责协调官。请根据用户的具体议题，为每位参会 AI 分配互不重叠、互补的核心思辨职责。必须仅输出严格 JSON 对象，不要附加解释。"
-        usr_p = (
-            f"【用户议题】{question}\n【背景约束】{context}\n【参会席位】\n{seat_desc}\n\n"
-            f"可选 stance_id 仅限：{', '.join(CORE_AUTO_STANCES)}\n"
-            '请输出 JSON，格式如下：\n{"seat_1":{"stance_id":"first_principles","role_title":"4-10字针对本议题的职责名","focus":"一句话具体负责什么"}}'
+
+async def _refine_seat_roles_with_coordinator(
+    *,
+    seats: List[Dict[str, Any]],
+    question: str,
+    context: str,
+    resolved_endpoints: Dict[str, tuple],
+    bridge_hub: Optional[LocalBridgeHub],
+) -> List[Dict[str, Any]]:
+    coord_ep = _pick_coordinator_endpoint(seats, resolved_endpoints)
+    if coord_ep is None:
+        return seats
+
+    ep_prov, ep_model, ep_url, ep_key, _ = coord_ep
+    seat_desc = "\n".join(f"- {s['seat_id']}: {s['display_name']} ({s['model']})" for s in seats)
+    sys_p = (
+        "你是多 AI 讨论的分工协调员。请严格围绕用户提出的具体问题和背景，为每位参会 AI 分配互不重叠、接地气的分析角度。"
+        "不要使用空洞的商学院或互联网黑话，仅输出严格 JSON 对象，不要附加解释。"
+    )
+    usr_p = (
+        f"【用户问题】{question}\n【补充背景】{context}\n【参会 AI】\n{seat_desc}\n\n"
+        f"可选 stance_id 仅限：{', '.join(CORE_AUTO_STANCES)}\n"
+        '请输出 JSON，格式如下：\n{"seat_1":{"stance_id":"first_principles","role_title":"4-10字平实具体的角度名","focus":"用一句大白话写清该 AI 专门负责分析哪一块问题"}}'
+    )
+    try:
+        res = await asyncio.wait_for(
+            stream_llm_completion(
+                provider=ep_prov,
+                model=ep_model,
+                base_url=ep_url,
+                api_key=ep_key,
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                temperature=0.2,
+                max_tokens=2048,
+                on_chunk=None,
+                bridge_hub=bridge_hub,
+            ),
+            timeout=18.0,
         )
-        try:
-            res = await asyncio.wait_for(
-                stream_llm_completion(
-                    provider=ep_prov,
-                    model=ep_model,
-                    base_url=ep_url,
-                    api_key=ep_key,
-                    system_prompt=sys_p,
-                    user_prompt=usr_p,
-                    temperature=0.2,
-                    max_tokens=450,
-                    on_chunk=None,
-                    bridge_hub=bridge_hub,
-                ),
-                timeout=15.0,
-            )
-            if not res.error and res.content.strip():
-                parsed = _parse_role_assignment_json(res.content)
-                used_live: set[str] = set()
-                for s in seats:
-                    entry = parsed.get(s["seat_id"])
-                    if not isinstance(entry, dict):
-                        continue
-                    st_id = str(entry.get("stance_id", "")).strip()
-                    if st_id not in COGNITIVE_STANCES or st_id in used_live:
-                        continue
-                    used_live.add(st_id)
-                    st_meta = COGNITIVE_STANCES[st_id]
-                    s["stance_id"] = st_id
-                    title = str(entry.get("role_title", "")).strip()
-                    s["stance_name"] = title if title and len(title) <= 18 else st_meta["name"]
-                    focus = str(entry.get("focus", "")).strip()
-                    if focus:
-                        s["role_reason"] = focus
-                        s["stance_prompt"] = f"【本议题专属职责】{focus}\n{st_meta['prompt']}"
-                    else:
-                        s["stance_prompt"] = st_meta["prompt"]
-        except Exception:
-            pass
+        if not res.error and res.content.strip():
+            parsed = _parse_role_assignment_json(res.content)
+            used_live: set[str] = set()
+            for s in seats:
+                entry = parsed.get(s["seat_id"])
+                if not isinstance(entry, dict):
+                    continue
+                st_id = str(entry.get("stance_id", "")).strip()
+                if st_id not in COGNITIVE_STANCES or st_id in used_live:
+                    continue
+                used_live.add(st_id)
+                st_meta = COGNITIVE_STANCES[st_id]
+                s["stance_id"] = st_id
+                title = str(entry.get("role_title", "")).strip()
+                s["stance_name"] = title if title and len(title) <= 18 else st_meta["name"]
+                focus = str(entry.get("focus", "")).strip()
+                if focus:
+                    s["role_reason"] = focus
+                    s["stance_prompt"] = f"【你的负责角度】{focus}"
+                else:
+                    s["stance_prompt"] = st_meta["prompt"]
+    except Exception:
+        pass
 
+    return seats
+
+
+async def _auto_assign_seat_roles(
+    *,
+    seats: List[Dict[str, Any]],
+    question: str,
+    context: str,
+    mode: DeliberationMode,
+    resolved_endpoints: Dict[str, tuple],
+    bridge_hub: Optional[LocalBridgeHub],
+    force_all: bool,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Assign distinct, complementary, domain-aware roles to each participating AI."""
+    seats, assigned = _apply_rule_based_seat_roles(
+        seats=seats, question=question, context=context, mode=mode, force_all=force_all
+    )
+    if not assigned or mode == DeliberationMode.RED_BLUE:
+        return seats, assigned
+    seats = await _refine_seat_roles_with_coordinator(
+        seats=seats,
+        question=question,
+        context=context,
+        resolved_endpoints=resolved_endpoints,
+        bridge_hub=bridge_hub,
+    )
     return seats, True
 
 
 def _prepare_seats(req: DeliberationRequest, raw_settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Prepare seat dictionaries and apply Red-Blue role overrides if red_blue mode is chosen."""
     if req.seats and len(req.seats) >= 2:
         seats = [s.model_dump() if isinstance(s, SeatConfig) else dict(s) for s in req.seats]
     else:
@@ -258,32 +316,31 @@ def _prepare_seats(req: DeliberationRequest, raw_settings: Dict[str, Any]) -> Li
         st_id = s.get("stance_id", "first_principles")
         if st_id in COGNITIVE_STANCES:
             s["stance_name"] = s.get("stance_name") or COGNITIVE_STANCES[st_id]["name"]
-            if not s.get("stance_prompt"):
-                s["stance_prompt"] = COGNITIVE_STANCES[st_id]["prompt"]
+            s["stance_prompt"] = s.get("stance_prompt") or COGNITIVE_STANCES[st_id]["prompt"]
+        elif st_id != "auto":
+            s["stance_name"] = s.get("stance_name") or COGNITIVE_STANCES["first_principles"]["name"]
+            s["stance_prompt"] = s.get("stance_prompt") or COGNITIVE_STANCES["first_principles"]["prompt"]
+        s["temperature"] = float(s.get("temperature", 0.6))
 
     if req.mode == DeliberationMode.RED_BLUE:
         rb_order = ["blue_proponent", "red_prosecutor", "pragmatic_operator", "quant_risk"]
         for idx, s in enumerate(seats):
-            role_key = rb_order[idx % len(rb_order)]
-            s["stance_id"] = role_key
-            s["stance_name"] = COGNITIVE_STANCES[role_key]["name"]
-            s["stance_prompt"] = COGNITIVE_STANCES[role_key]["prompt"]
-
+            rk = rb_order[idx % len(rb_order)]
+            s["stance_id"] = rk
+            s["stance_name"] = COGNITIVE_STANCES[rk]["name"]
+            s["stance_prompt"] = COGNITIVE_STANCES[rk]["prompt"]
     return seats
 
 
 async def _simulate_streaming_chunks(
-    full_text: str,
-    on_chunk: Any,
-    chunk_size: int = 26,
-    delay_sec: float = 0.011,
+    text: str,
+    emit_cb: Callable[[str], Any],
+    chunk_size: int = 32,
+    delay_sec: float = 0.012,
 ) -> None:
-    """Emit smooth streaming chunks in sandbox demo mode."""
-    if not on_chunk:
-        return
-    for i in range(0, len(full_text), chunk_size):
-        piece = full_text[i : i + chunk_size]
-        res = on_chunk(piece)
+    for i in range(0, len(text), chunk_size):
+        piece = text[i : i + chunk_size]
+        res = emit_cb(piece)
         if asyncio.iscoroutine(res):
             await res
         await asyncio.sleep(delay_sec)
@@ -305,16 +362,15 @@ async def _execute_model_turn(
     stagger_idx: int = 0,
     bridge_hub: Optional[LocalBridgeHub] = None,
     relay_broker: Optional[ManualRelayBroker] = None,
-    annotate_fallback: bool = False,
 ) -> LLMCallResult:
     """Unified dispatcher for Demo, Manual Clipboard Relay, Local Subscription CLI, Bridge, and HTTP APIs."""
     ep_prov, ep_model, ep_url, ep_key, _ = ep
 
-    # 1. Built-in Sandbox Demo
+    # 1. Explicit offline Sandbox Demo
     if ep_prov == "demo":
         t0 = time.perf_counter()
         demo_text = demo_fn()
-        await asyncio.sleep(0.08 * stagger_idx)
+        await asyncio.sleep(0.06 * stagger_idx)
         if on_chunk:
             await _simulate_streaming_chunks(demo_text, on_chunk)
         return LLMCallResult(
@@ -325,14 +381,14 @@ async def _execute_model_turn(
             tokens=max(1, len(demo_text) // 2),
         )
 
-    # 2. Interactive Desktop / Web Subscription Relay (ChatGPT / Claude / Antigravity open window)
+    # 2. Interactive Desktop / Web Subscription Relay
     if ep_prov == "manual_relay":
         t0 = time.perf_counter()
         if relay_broker is None:
             demo_text = demo_fn()
             return LLMCallResult(content=demo_text, provider="demo", model=ep_model, tokens=len(demo_text) // 2)
 
-        combined_prompt = f"【系统角色与规则】\n{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt
+        combined_prompt = f"【角色与要求】\n{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt
         meta = relay_broker.create_relay(
             phase_label=phase_label,
             seat_id=seat_id,
@@ -355,7 +411,7 @@ async def _execute_model_turn(
             tokens=max(1, len(final_text) // 2),
         )
 
-    # 3. Live Local Subscription CLI / Remote Laptop Bridge / Cloud or Local HTTP API
+    # 3. LIVE model execution — NEVER substitute fake demo simulator prose on failure!
     res = await stream_llm_completion(
         provider=ep_prov,
         model=ep_model,
@@ -368,13 +424,24 @@ async def _execute_model_turn(
         on_chunk=on_chunk,
         bridge_hub=bridge_hub,
     )
-    if res.error or not res.content.strip():
-        fb_raw = demo_fn()
-        if annotate_fallback:
-            fb_raw = f"> *(注：`{ep_prov}` 调用返回异常 `{res.error}`，已启用本地应急推演兜底)*\n\n{fb_raw}"
-        if on_chunk:
-            await on_chunk(fb_raw)
-        res.content = fb_raw
+    if (res.error or not res.content.strip()) and res.latency_ms < 60000:
+        retry_res = await stream_llm_completion(
+            provider=ep_prov,
+            model=ep_model,
+            base_url=ep_url,
+            api_key=ep_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_chunk=on_chunk,
+            bridge_hub=bridge_hub,
+        )
+        retry_res.latency_ms += res.latency_ms
+        res = retry_res
+
+    if not res.error and not res.content.strip():
+        res.error = "模型返回为空，未生成有效内容"
     return res
 
 
@@ -407,19 +474,17 @@ async def run_deliberation_stream(
     if prior_session:
         prev_syn = (prior_session.get("synthesis") or {}).get("content", "")
         lineage_header = (
-            f"【前序决策背景】原命题：{prior_session.get('question', '')}\n"
-            f"前序最优裁决摘要：\n{prev_syn[:1600]}\n\n"
-            f"【本轮新增约束/追问变化】：{req.question}"
+            f"【前序讨论背景】原问题：{prior_session.get('question', '')}\n"
+            f"前序结论摘要：\n{prev_syn[:1600]}\n\n"
+            f"【本轮新增条件/追问】：{req.question}"
         )
         effective_context = f"{lineage_header}\n{effective_context}".strip()
 
-    seats, roles_auto_assigned = await _auto_assign_seat_roles(
+    seats, roles_auto_assigned = _apply_rule_based_seat_roles(
         seats=seats,
         question=req.question,
         context=effective_context,
         mode=req.mode,
-        resolved_endpoints=resolved_endpoints,
-        bridge_hub=bridge_hub,
         force_all=bool(req.auto_assign_roles),
     )
 
@@ -458,76 +523,99 @@ async def run_deliberation_stream(
         "seats": seats,
         "roles_auto_assigned": roles_auto_assigned,
     }
-    if roles_auto_assigned:
+
+    if (
+        roles_auto_assigned
+        and req.mode != DeliberationMode.RED_BLUE
+        and any_live
+        and _pick_coordinator_endpoint(seats, resolved_endpoints) is not None
+    ):
         yield {
-            "type": "roles_assigned",
-            "seats": seats,
+            "type": "phase_start",
+            "phase": "assign_roles",
+            "title": "准备中 · 自动分配讨论视角",
+            "subtitle": "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…",
         }
+        seats = await _refine_seat_roles_with_coordinator(
+            seats=seats,
+            question=req.question,
+            context=effective_context,
+            resolved_endpoints=resolved_endpoints,
+            bridge_hub=bridge_hub,
+        )
+        for s in seats:
+            alias_to_seat[s["alias"]] = s
+        session["seats"] = seats
+        storage.save_session_payload(session)
+
+    if roles_auto_assigned:
+        yield {"type": "roles_assigned", "seats": seats}
 
     total_tokens = 0
     total_calls = 0
 
     # =========================================================================
-    # PHASE 1: INDEPENDENT BLIND PROPOSALS (并行独立盲评立论)
+    # PHASE 1: INDEPENDENT PROPOSALS
     # =========================================================================
     yield {
         "type": "phase_start",
         "phase": "propose",
-        "title": "阶段一 · 独立盲评立论",
-        "subtitle": "各席位主流模型（订阅 CLI / API / 桌面接力）在互不可见的隔离状态下并行推导初始方案，彻底杜绝锚定偏见。",
+        "title": "阶段一 · 独立发表观点",
+        "subtitle": "各位 AI 互不可见、独立作答，避免互相跟风。",
     }
 
     q_phase1: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
     async def _run_proposal(idx: int, seat: Dict[str, Any]) -> Dict[str, Any]:
         sid = seat["seat_id"]
+        sys_prompt = (
+            f"你是一位参与多 AI 讨论的顾问，本次你负责从【{seat['stance_name']}】的角度帮用户分析问题。\n"
+            f"{seat['stance_prompt']}\n"
+            f"{PLAIN_STYLE_RULE}\n"
+            "请用中文 Markdown 输出 350–600 字的独立建议：先一句话亮明你的核心判断，再结合用户给出的具体条件讲清理由、关键风险和眼下能做的事。不要客套，不要照搬题目废话。"
+        )
+        usr_prompt = f"【用户的问题】\n{req.question}"
+        if effective_context:
+            usr_prompt += f"\n\n【用户的具体背景与限制条件】\n{effective_context}"
 
         async def _emit_delta(delta: str) -> None:
             await q_phase1.put({"type": "seat_stream", "phase": "propose", "seat_id": sid, "delta": delta})
-
-        sys_prompt = (
-            f"你是枢机多模型决策议事厅的席位成员。你的认知透镜是【{seat['stance_name']}】。\n"
-            f"{seat['stance_prompt']}\n"
-            "请针对用户的重大决策或判断问题，独立给出结构清晰、论据扎实、直指核心矛盾的立论方案（使用中文 Markdown，包含核心主张、关键逻辑推演、执行路径与主要风险边界，控制在 450-700 字左右）。"
-        )
-        usr_prompt = f"【决策核心命题】\n{req.question}"
-        if effective_context:
-            usr_prompt += f"\n\n【已知背景与约束条件】\n{effective_context}"
 
         res = await _execute_model_turn(
             ep=resolved_endpoints[sid],
             seat_id=sid,
             seat_name=seat["display_name"],
-            phase_label="阶段一 · 独立立论",
+            phase_label="阶段一 · 独立观点",
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
-            temperature=seat.get("temperature", 0.6),
-            max_tokens=1800,
+            temperature=seat["temperature"],
+            max_tokens=4096,
             demo_fn=lambda: generate_demo_proposal(req.question, effective_context, seat, idx),
             event_queue=q_phase1,
             on_chunk=_emit_delta,
             stagger_idx=idx,
             bridge_hub=bridge_hub,
             relay_broker=relay_broker,
-            annotate_fallback=True,
         )
-
-        cleaned_content, reasoning = strip_reasoning_blocks(res.content)
-        record = {
+        failed = bool(res.error) or not res.content.strip()
+        cleaned, extracted_think = strip_reasoning_blocks(res.content)
+        rec = {
             "seat_id": sid,
             "display_name": seat["display_name"],
             "provider": seat["effective_provider"],
             "model": seat["effective_model"],
             "stance_name": seat["stance_name"],
             "alias": seat["alias"],
-            "content": cleaned_content or res.content,
-            "reasoning": res.reasoning or reasoning,
+            "content": cleaned or res.content,
+            "reasoning": res.reasoning or extracted_think,
             "latency_ms": res.latency_ms,
             "tokens": res.tokens,
-            "routed_note": seat.get("routed_note", ""),
+            "routed_note": seat["routed_note"],
+            "failed": failed,
+            "error": res.error or "",
         }
-        await q_phase1.put({"type": "proposal_ready", "proposal": record})
-        return record
+        await q_phase1.put({"type": "proposal_ready", "proposal": rec})
+        return rec
 
     tasks_p1 = [asyncio.create_task(_run_proposal(i, s)) for i, s in enumerate(seats)]
 
@@ -542,9 +630,9 @@ async def run_deliberation_stream(
         if ev is None:
             break
         if ev["type"] == "proposal_ready":
-            p = ev["proposal"]
-            proposals_map[p["seat_id"]] = p
-            total_tokens += p.get("tokens", 0)
+            prop = ev["proposal"]
+            proposals_map[prop["seat_id"]] = prop
+            total_tokens += prop.get("tokens", 0)
             total_calls += 1
         yield ev
     await closer_p1
@@ -552,19 +640,85 @@ async def run_deliberation_stream(
     session["proposals"] = [proposals_map[s["seat_id"]] for s in seats if s["seat_id"] in proposals_map]
     storage.save_session_payload(session)
 
+    healthy_seats: List[Dict[str, Any]] = []
+    healthy_aliases: List[str] = []
+    failed_notes: List[str] = []
+    for s in seats:
+        p = proposals_map.get(s["seat_id"])
+        if p and not p.get("failed") and (p.get("content") or "").strip():
+            healthy_seats.append(s)
+            healthy_aliases.append(s["alias"])
+        else:
+            err_msg = (p.get("error") if p else "") or "未返回内容"
+            failed_notes.append(f"- **{s['display_name']}**（{s['effective_model']}）：`{err_msg}`")
+    healthy_aliases.sort()
+
+    if len(healthy_aliases) == 0:
+        err_body = (
+            "### 本次讨论未能完成\n\n"
+            "所有参会模型在第一阶段均调用失败，系统已停止后续步骤（不会用模拟内容冒充真实回答）：\n\n"
+            + "\n".join(failed_notes)
+            + "\n\n请前往「模型与连接设置」点击对应模型旁的「测试」排查登录状态、路径或 API 配额后重试。"
+        )
+        syn_rec = {
+            "arbiter_name": "系统诊断提示",
+            "provider": "error",
+            "model": "",
+            "content": err_body,
+            "latency_ms": 0,
+            "tokens": 0,
+            "failed": True,
+        }
+        session["synthesis"] = syn_rec
+        session["status"] = "error"
+        session["metrics"]["total_tokens"] = total_tokens
+        session["metrics"]["total_calls"] = total_calls
+        session["metrics"]["duration_sec"] = round(time.perf_counter() - t_start, 2)
+        storage.save_session_payload(session)
+        yield {"type": "synthesis_ready", "synthesis": syn_rec}
+        yield {"type": "session_complete", "session_id": session_id, "metrics": session["metrics"], "consensus_index": 0, "kendalls_w": 0}
+        return
+
+    if len(healthy_aliases) == 1:
+        only_seat = healthy_seats[0]
+        only_prop = proposals_map[only_seat["seat_id"]]["content"]
+        note = (
+            f"> **提示**：本次仅有 **{only_seat['display_name']}** 成功返回有效观点，其余席位调用失败，因此跳过了互相挑刺与投票阶段，直接呈现该模型的真实建议：\n>\n"
+            + "\n".join(failed_notes)
+            + f"\n\n---\n\n{only_prop}"
+        )
+        syn_rec = {
+            "arbiter_name": f"单席真实结论（{only_seat['display_name']}）",
+            "provider": only_seat["effective_provider"],
+            "model": only_seat["effective_model"],
+            "content": note,
+            "latency_ms": 0,
+            "tokens": 0,
+        }
+        session["synthesis"] = syn_rec
+        session["status"] = "completed"
+        session["metrics"]["total_tokens"] = total_tokens
+        session["metrics"]["total_calls"] = total_calls
+        session["metrics"]["duration_sec"] = round(time.perf_counter() - t_start, 2)
+        storage.save_session_payload(session)
+        yield {"type": "synthesis_ready", "synthesis": syn_rec}
+        yield {"type": "session_complete", "session_id": session_id, "metrics": session["metrics"], "consensus_index": 100, "kendalls_w": 1.0}
+        return
+
     # =========================================================================
-    # PHASE 2: BLIND PEER CROSS-EXAMINATION (匿名交叉质询与四维打分)
+    # PHASE 2: BLIND PEER CRITIQUE
     # =========================================================================
     yield {
         "type": "phase_start",
         "phase": "critique",
-        "title": "阶段二 · 匿名交叉质询与多维盲评",
-        "subtitle": "屏蔽全部模型厂商署名（随机代号 Alpha/Beta/Gamma/Delta），各模型从逻辑、可行性、风控、洞察四维严苛互评并狙击盲点。",
+        "title": "阶段二 · 匿名互评与挑刺",
+        "subtitle": "隐去模型名字（代号 Alpha/Beta/Gamma），互相找出盲点、不现实的前提并打分排序。",
+        "seats": healthy_seats,
     }
 
     anonymized_bundle = "\n\n---\n\n".join(
-        f"## 匿名方案 {alias}\n\n{proposals_map[alias_to_seat[alias]['seat_id']]['content']}"
-        for alias in ordered_aliases
+        f"## 方案 {alias}\n\n{proposals_map[alias_to_seat[alias]['seat_id']]['content']}"
+        for alias in healthy_aliases
     )
 
     q_phase2: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
@@ -572,60 +726,56 @@ async def run_deliberation_stream(
     async def _run_peer_review(idx: int, seat: Dict[str, Any]) -> Dict[str, Any]:
         sid = seat["seat_id"]
         sys_prompt = (
-            f"你是匿名同行评审委员，秉持【{seat['stance_name']}】视角，铁面无私地审查各匿名方案。\n"
-            "严禁和稀泥！你必须找出每个方案最核心的亮点与最致命的隐含漏洞，并输出严格的 JSON 格式。"
+            f"你是一位实话实说的匿名评审，从【{seat['stance_name']}】角度审阅所有方案。\n"
+            f"{PLAIN_STYLE_RULE}\n"
+            "请用大白话直指每个方案最实在的优点和最要命的漏洞或盲区，并客观打分排序（不要因为某个方案像你刚才的写法就偏心排第一，如果其他方案整体更扎实或更切中要害，请大方排在前面），仅输出严格 JSON。"
         )
-        schema_example = (
-            '{\n'
-            '  "evaluations": [\n'
-            '    {\n'
-            '      "alias": "Alpha",\n'
-            '      "scores": {"logic": 8.5, "feasibility": 7.5, "risk_control": 8.0, "insight": 8.5},\n'
-            '      "merit": "一句话指出该方案最值得保留的核心优势",\n'
-            '      "flaw": "一句话犀利指出该方案最大的逻辑漏洞、盲区或执行陷阱"\n'
-            '    }\n'
-            '  ],\n'
-            f'  "ranking": {ordered_aliases}\n'
-            '}'
-        )
+        ctx_part = f"\n【用户背景】\n{effective_context}\n\n" if effective_context else "\n"
         usr_prompt = (
-            f"【原始决策问题】\n{req.question}\n\n"
-            f"【待盲评的匿名方案集合】\n{anonymized_bundle}\n\n"
-            f"请对上述全部方案（{', '.join(ordered_aliases)}）逐一打分（1-10分）并给出优缺点质询，最后按综合优劣从高到低排序。\n"
-            f"请仅输出如下 JSON 代码块：\n```json\n{schema_example}\n```"
+            f"【用户问题】\n{req.question}\n{ctx_part}"
+            f"【待评审的匿名方案】\n{anonymized_bundle}\n\n"
+            f"请对全部方案（{', '.join(healthy_aliases)}）按 1-10 分打分（logic 逻辑、feasibility 可行性、risk_control 风险把控、insight 洞察）并从高到低排序，输出严格 JSON：\n"
+            f'```json\n{{"evaluations":[{{"alias":"{healthy_aliases[0]}","scores":{{"logic":8.5,"feasibility":8.0,"risk_control":8.0,"insight":8.5}},"merit":"用一两句大白话说清最实在的优点","flaw":"用一两句大白话直指最关键的盲点或脱离实际之处"}}],"ranking":{json.dumps(healthy_aliases)}}}\n```'
         )
 
         res = await _execute_model_turn(
             ep=resolved_endpoints[sid],
             seat_id=sid,
             seat_name=seat["display_name"],
-            phase_label="阶段二 · 匿名交叉质询",
+            phase_label="阶段二 · 匿名互评",
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
             temperature=0.3,
-            max_tokens=1500,
-            demo_fn=lambda: generate_demo_peer_review(seat, seat["alias"], ordered_aliases, session_id),
+            max_tokens=4096,
+            demo_fn=lambda: generate_demo_peer_review(seat, seat["alias"], healthy_aliases, session_id),
             event_queue=q_phase2,
             stagger_idx=idx,
             bridge_hub=bridge_hub,
             relay_broker=relay_broker,
         )
-
-        critiques, ranking = parse_peer_review_output(res.content, ordered_aliases)
+        failed = bool(res.error) or not res.content.strip()
+        if failed:
+            critiques_dump: List[Dict[str, Any]] = []
+            ranking: List[str] = []
+        else:
+            critiques, ranking = parse_peer_review_output(res.content, healthy_aliases)
+            critiques_dump = [c.model_dump() for c in critiques]
         rec = {
             "reviewer_seat_id": sid,
             "reviewer_name": seat["display_name"],
             "reviewer_model": seat["effective_model"],
             "reviewer_stance": seat["stance_name"],
-            "critiques": [c.model_dump() for c in critiques],
+            "critiques": critiques_dump,
             "ranking": ranking,
             "latency_ms": res.latency_ms,
             "tokens": res.tokens,
+            "failed": failed,
+            "error": res.error or "",
         }
         await q_phase2.put({"type": "review_ready", "review": rec})
         return rec
 
-    tasks_p2 = [asyncio.create_task(_run_peer_review(i, s)) for i, s in enumerate(seats)]
+    tasks_p2 = [asyncio.create_task(_run_peer_review(i, s)) for i, s in enumerate(healthy_seats)]
 
     async def _close_q2() -> None:
         await asyncio.gather(*tasks_p2)
@@ -645,14 +795,15 @@ async def run_deliberation_stream(
     await closer_p2
 
     session["peer_reviews"] = reviews_list
-    init_rankings = [r["ranking"] for r in reviews_list]
+    valid_reviews = [r for r in reviews_list if not r.get("failed") and r.get("ranking")]
+    init_rankings = [r["ranking"] for r in valid_reviews]
     init_criteria_maps: List[Dict[str, CriteriaScores]] = [
         {c["target_alias"]: CriteriaScores(**c["scores"]) for c in r["critiques"]}
-        for r in reviews_list
+        for r in valid_reviews
     ]
 
     initial_scoreboard = compute_consensus_scoreboard(
-        aliases=ordered_aliases,
+        aliases=healthy_aliases,
         alias_to_seat=alias_to_seat,
         rankings=init_rankings,
         criteria_maps=init_criteria_maps,
@@ -666,41 +817,42 @@ async def run_deliberation_stream(
         }
     )
     storage.save_session_payload(session)
-
     yield {"type": "scoreboard_update", "stage": "initial", "scoreboard": initial_scoreboard}
 
     latest_proposals_by_alias: Dict[str, str] = {
         alias: proposals_map[alias_to_seat[alias]["seat_id"]]["content"]
-        for alias in ordered_aliases
+        for alias in healthy_aliases
     }
     final_scoreboard = initial_scoreboard
+    rebuttal_highlights: List[str] = []
 
     # =========================================================================
-    # PHASE 3 & 4: MULTI-ROUND REBUTTAL & FINAL BORDA VOTE
+    # PHASE 3 & 4: REBUTTAL & FINAL VOTE
     # =========================================================================
     if req.mode != DeliberationMode.FAST_COUNCIL:
         yield {
             "type": "phase_start",
             "phase": "rebuttal",
-            "title": f"阶段三 · 多轮思想交锋与修正演进（共 {req.rebuttal_rounds} 轮）",
-            "subtitle": "各席位直面同行尖锐质询，进行针对性反驳（DEFEND）、互补融合（INTEGRATE）或路径修正（PIVOT），禁止无原则附和。",
+            "title": f"阶段三 · 正面回应与观点修正（共 {req.rebuttal_rounds} 轮）",
+            "subtitle": "各位 AI 直面其他人的批评：不同意的直接反驳，对方说中要害的坦诚吸收并完善自己的建议。",
+            "seats": healthy_seats,
         }
 
-        critiques_for_alias: Dict[str, List[str]] = {a: [] for a in ordered_aliases}
-        for rev in reviews_list:
+        critiques_for_alias: Dict[str, List[str]] = {a: [] for a in healthy_aliases}
+        for rev in valid_reviews:
             for c in rev["critiques"]:
                 t_alias = c["target_alias"]
                 if t_alias in critiques_for_alias and c.get("flaw"):
                     critiques_for_alias[t_alias].append(
-                        f"- 评审质询：{c['flaw']}（同时肯定亮点：{c.get('merit', '无')}）"
+                        f"- 批评：{c['flaw']}（认可优点：{c.get('merit', '无')}）"
                     )
 
         for r_num in range(1, req.rebuttal_rounds + 1):
-            yield {"type": "rebuttal_round_start", "round_num": r_num}
+            yield {"type": "rebuttal_round_start", "round_num": r_num, "seats": healthy_seats}
             q_reb: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
             current_arena_snapshot = "\n\n---\n\n".join(
-                f"### 方案 {a} 当前版本\n{latest_proposals_by_alias[a]}" for a in ordered_aliases
+                f"### 方案 {a} 当前观点\n{latest_proposals_by_alias[a]}" for a in healthy_aliases
             )
 
             async def _run_rebuttal(idx: int, seat: Dict[str, Any], round_idx: int) -> Dict[str, Any]:
@@ -712,39 +864,31 @@ async def run_deliberation_stream(
                         {"type": "seat_stream", "phase": f"rebuttal_{round_idx}", "seat_id": sid, "delta": delta}
                     )
 
-                incoming_flaws = "\n".join(critiques_for_alias.get(my_alias, [])) or "- 暂无特定质疑"
+                incoming_flaws = "\n".join(critiques_for_alias.get(my_alias, [])) or "- 暂无特定质疑，请结合其他方案补充完善你的建议。"
                 sys_prompt = (
-                    f"你是方案 {my_alias} 的作者，认知透镜为【{seat['stance_name']}】。\n"
-                    "【反群体迷思铁律】：严禁无原则迎合他人！对于不合理的质疑请有力反驳（DEFEND）；"
-                    "对于真正刺中你盲点的批评以及竞争方案中更优的机制，请坦诚吸收升级（INTEGRATE 或 PIVOT）。\n"
-                    "请输出 JSON 代码块。"
+                    f"你是方案 {my_alias} 的作者（负责角度：{seat['stance_name']}）。不要盲目附和别人！"
+                    "对方没看懂或说得不对的地方请直接反驳（DEFEND）；如果别人确实指出了你的盲区或有更好的思路，"
+                    "请坦诚吸收并修改你的建议（INTEGRATE 或 PIVOT）。\n"
+                    f"{PLAIN_STYLE_RULE}\n请输出严格 JSON。"
                 )
-                reb_schema = (
-                    '{\n'
-                    '  "stance_action": "INTEGRATE",\n'
-                    '  "key_rebuttal": "针对同行质疑的有力反驳或边界澄清（80-150字）",\n'
-                    '  "concessions": "你决定从其他方案吸收融合的具体亮点（60-120字）",\n'
-                    '  "refined_proposal": "升级演进后的完整核心方案（Markdown格式，250-450字）",\n'
-                    '  "confidence": 86\n'
-                    '}'
-                )
+                ctx_part = f"\n【用户背景】\n{effective_context}\n\n" if effective_context else "\n"
                 usr_prompt = (
-                    f"【原始决策命题】\n{req.question}\n\n"
-                    f"【当前第 {round_idx} 轮交锋 · 全场匿名方案快照】\n{current_arena_snapshot}\n\n"
-                    f"【针对你的方案 {my_alias} 的同行尖锐质询】\n{incoming_flaws}\n\n"
-                    f"请进行第 {round_idx} 轮辩论回应与方案迭代，严格按以下 JSON 输出（stance_action 仅限 DEFEND / INTEGRATE / PIVOT）：\n"
-                    f"```json\n{reb_schema}\n```"
+                    f"【用户问题】\n{req.question}\n{ctx_part}"
+                    f"【当前各方观点】\n{current_arena_snapshot}\n\n"
+                    f"【其他人对你（方案 {my_alias}）的批评】\n{incoming_flaws}\n\n"
+                    "请按严格 JSON 输出你的回应与修正版建议（stance_action 仅限 DEFEND / INTEGRATE / PIVOT，refined_proposal 用平实中文写 250–400 字）：\n"
+                    '```json\n{"stance_action":"INTEGRATE","key_rebuttal":"你坚持的核心判断或对不合理质疑的反驳（60-120字）","concessions":"你认同并吸收的其他人观点（60-120字）","refined_proposal":"修正后的完整核心建议（Markdown）","confidence":85}\n```'
                 )
 
                 res = await _execute_model_turn(
                     ep=resolved_endpoints[sid],
                     seat_id=sid,
                     seat_name=seat["display_name"],
-                    phase_label=f"阶段三 · 第 {round_idx} 轮交锋反驳",
+                    phase_label=f"阶段三 · 第 {round_idx} 轮交锋",
                     system_prompt=sys_prompt,
                     user_prompt=usr_prompt,
                     temperature=0.5,
-                    max_tokens=1600,
+                    max_tokens=4096,
                     demo_fn=lambda: generate_demo_rebuttal(req.question, effective_context, seat, my_alias, round_idx),
                     event_queue=q_reb,
                     on_chunk=_emit_reb_delta,
@@ -752,26 +896,48 @@ async def run_deliberation_stream(
                     bridge_hub=bridge_hub,
                     relay_broker=relay_broker,
                 )
-                parsed = parse_rebuttal_output(res.content)
-                turn_rec = {
-                    "round_num": round_idx,
-                    "seat_id": sid,
-                    "seat_name": seat["display_name"],
-                    "model": seat["effective_model"],
-                    "stance_name": seat["stance_name"],
-                    "alias": my_alias,
-                    "stance_action": parsed["stance_action"],
-                    "key_rebuttal": parsed["key_rebuttal"],
-                    "concessions": parsed["concessions"],
-                    "refined_proposal": parsed["refined_proposal"],
-                    "confidence": parsed["confidence"],
-                    "latency_ms": res.latency_ms,
-                    "tokens": res.tokens,
-                }
+                failed = bool(res.error) or not res.content.strip()
+                if failed:
+                    turn_rec = {
+                        "round_num": round_idx,
+                        "seat_id": sid,
+                        "seat_name": seat["display_name"],
+                        "model": seat["effective_model"],
+                        "stance_name": seat["stance_name"],
+                        "alias": my_alias,
+                        "stance_action": "ERROR",
+                        "key_rebuttal": "",
+                        "concessions": "",
+                        "refined_proposal": "",
+                        "confidence": 0,
+                        "latency_ms": res.latency_ms,
+                        "tokens": res.tokens,
+                        "failed": True,
+                        "error": res.error or "",
+                    }
+                else:
+                    parsed = parse_rebuttal_output(res.content)
+                    turn_rec = {
+                        "round_num": round_idx,
+                        "seat_id": sid,
+                        "seat_name": seat["display_name"],
+                        "model": seat["effective_model"],
+                        "stance_name": seat["stance_name"],
+                        "alias": my_alias,
+                        "stance_action": parsed["stance_action"],
+                        "key_rebuttal": parsed["key_rebuttal"],
+                        "concessions": parsed["concessions"],
+                        "refined_proposal": parsed["refined_proposal"],
+                        "confidence": parsed["confidence"],
+                        "latency_ms": res.latency_ms,
+                        "tokens": res.tokens,
+                        "failed": False,
+                        "error": "",
+                    }
                 await q_reb.put({"type": "rebuttal_ready", "round_num": round_idx, "turn": turn_rec})
                 return turn_rec
 
-            tasks_reb = [asyncio.create_task(_run_rebuttal(i, s, r_num)) for i, s in enumerate(seats)]
+            tasks_reb = [asyncio.create_task(_run_rebuttal(i, s, r_num)) for i, s in enumerate(healthy_seats)]
 
             async def _close_qreb() -> None:
                 await asyncio.gather(*tasks_reb)
@@ -786,15 +952,21 @@ async def run_deliberation_stream(
                 if ev["type"] == "rebuttal_ready":
                     t_rec = ev["turn"]
                     round_turns.append(t_rec)
-                    latest_proposals_by_alias[t_rec["alias"]] = t_rec["refined_proposal"]
+                    if not t_rec.get("failed") and (t_rec.get("refined_proposal") or "").strip():
+                        latest_proposals_by_alias[t_rec["alias"]] = t_rec["refined_proposal"]
+                        if t_rec.get("key_rebuttal"):
+                            rebuttal_highlights.append(
+                                f"- {t_rec['seat_name']}（{t_rec['alias']}·{t_rec['stance_action']}）：反驳/坚持「{t_rec['key_rebuttal']}」；吸收「{t_rec.get('concessions', '')}」"
+                            )
+                        critiques_for_alias[t_rec["alias"]].append(f"- 第 {r_num} 轮吸收修正：{t_rec.get('concessions', '')}")
                     total_tokens += t_rec.get("tokens", 0)
                     total_calls += 1
-                    critiques_for_alias[t_rec["alias"]].append(f"- 第 {r_num} 轮自省演进：{t_rec['concessions']}")
                 yield ev
             await closer_reb
 
-            avg_conf = int(round(sum(t["confidence"] for t in round_turns) / max(1, len(round_turns))))
-            integrate_ratio = sum(1 for t in round_turns if t["stance_action"] in ("INTEGRATE", "PIVOT")) / max(1, len(round_turns))
+            valid_turns = [t for t in round_turns if not t.get("failed")]
+            avg_conf = int(round(sum(t["confidence"] for t in valid_turns) / max(1, len(valid_turns)))) if valid_turns else 0
+            integrate_ratio = sum(1 for t in valid_turns if t["stance_action"] in ("INTEGRATE", "PIVOT")) / max(1, len(valid_turns))
             est_conv = min(96, int(round(initial_scoreboard["consensus_index"] * 0.5 + avg_conf * 0.3 + integrate_ratio * 25)))
             session["rebuttal_rounds"].append({"round_num": r_num, "turns": round_turns, "avg_confidence": avg_conf})
             session["metrics"]["convergence_curve"].append(
@@ -802,76 +974,84 @@ async def run_deliberation_stream(
             )
             storage.save_session_payload(session)
 
-        # PHASE 4: BORDA COUNT & FINAL CONSENSUS VOTE
+        # PHASE 4: FINAL VOTE
         yield {
             "type": "phase_start",
             "phase": "vote",
-            "title": "阶段四 · 博达计数（Borda Count）与终局共识表决",
-            "subtitle": "基于多轮交锋演进后的终版匿名方案，全体席位投出最终排序票并保留少数派边界条件，解算 Kendall's W 协同系数。",
+            "title": "阶段四 · 终局排序投票",
+            "subtitle": "看完修正后的最终方案，各位 AI 投出最终排序票并注明最需注意的前提。",
+            "seats": healthy_seats,
         }
 
         final_arena_bundle = "\n\n---\n\n".join(
-            f"## 演进终版方案 {a}\n\n{latest_proposals_by_alias[a]}" for a in ordered_aliases
+            f"## 终版方案 {a}\n\n{latest_proposals_by_alias[a]}" for a in healthy_aliases
         )
-        init_leader_order = [row["alias"] for row in initial_scoreboard["leaderboard"]] or ordered_aliases
+        init_leader_order = [row["alias"] for row in initial_scoreboard["leaderboard"]] or healthy_aliases
         q_vote: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
         async def _run_final_vote(idx: int, seat: Dict[str, Any]) -> Dict[str, Any]:
             sid = seat["seat_id"]
             sys_prompt = (
-                f"你是枢机议事厅最终表决委员（视角：{seat['stance_name']}）。"
-                "请抛弃门户之见，客观评估经过多轮辩论修正后的各终版匿名方案，投出最终 Borda 排序票并指出执行前提条件。"
-            )
-            vote_schema = (
-                '{\n'
-                f'  "ranking": {init_leader_order},\n'
-                '  "scores": {\n'
-                '    "Alpha": {"logic": 9.0, "feasibility": 8.8, "risk_control": 8.7, "insight": 8.5}\n'
-                '  },\n'
-                f'  "endorsed_alias": "{init_leader_order[0]}",\n'
-                '  "rationale": "为什么该演进方案代表了当前最优解（一句话）",\n'
-                '  "caveat": "批准该方案必须附带的一条关键风控前提或保留意见"\n'
-                '}'
+                f"你是参与最终投票的评委（角度：{seat['stance_name']}）。抛开偏见，从最能帮到用户的角度对终版方案打分排序（不要因为某个方案像自己的写法就偏心排第一，谁最全面落地就推谁），输出严格 JSON。\n"
+                f"{PLAIN_STYLE_RULE}"
             )
             usr_prompt = (
-                f"【决策命题】\n{req.question}\n\n"
-                f"【辩论演进后的终版匿名方案】\n{final_arena_bundle}\n\n"
-                f"请对全部方案（{', '.join(ordered_aliases)}）进行终局打分与排序，严格输出 JSON：\n```json\n{vote_schema}\n```"
+                f"【用户问题】\n{req.question}\n\n"
+                f"【终版匿名方案】\n{final_arena_bundle}\n\n"
+                f'请输出严格 JSON：\n```json\n{{"ranking":{json.dumps(healthy_aliases)},"scores":{{"{healthy_aliases[0]}":{{"logic":8.8,"feasibility":8.8,"risk_control":8.5,"insight":8.5}}}},"endorsed_alias":"{healthy_aliases[0]}","rationale":"用一句大白话说清为什么首推它","caveat":"采用该方案最需要注意的一个前提或提醒"}}\n```'
             )
 
             res = await _execute_model_turn(
                 ep=resolved_endpoints[sid],
                 seat_id=sid,
                 seat_name=seat["display_name"],
-                phase_label="阶段四 · 终局博达表决",
+                phase_label="阶段四 · 终局投票",
                 system_prompt=sys_prompt,
                 user_prompt=usr_prompt,
                 temperature=0.25,
-                max_tokens=1200,
-                demo_fn=lambda: generate_demo_final_vote(seat, ordered_aliases, init_leader_order, session_id),
+                max_tokens=4096,
+                demo_fn=lambda: generate_demo_final_vote(seat, healthy_aliases, init_leader_order, session_id),
                 event_queue=q_vote,
                 stagger_idx=idx,
                 bridge_hub=bridge_hub,
                 relay_broker=relay_broker,
             )
-
-            parsed_v = parse_final_vote_output(res.content, ordered_aliases)
-            v_rec = {
-                "voter_seat_id": sid,
-                "voter_name": seat["display_name"],
-                "voter_model": seat["effective_model"],
-                "ranking": parsed_v["ranking"],
-                "scores_by_alias": {k: v.model_dump() for k, v in parsed_v["scores_by_alias"].items()},
-                "endorsed_alias": parsed_v["endorsed_alias"],
-                "rationale": parsed_v["rationale"],
-                "caveat": parsed_v["caveat"],
-                "latency_ms": res.latency_ms,
-                "tokens": res.tokens,
-            }
+            failed = bool(res.error) or not res.content.strip()
+            if failed:
+                v_rec = {
+                    "voter_seat_id": sid,
+                    "voter_name": seat["display_name"],
+                    "voter_model": seat["effective_model"],
+                    "ranking": [],
+                    "scores_by_alias": {},
+                    "endorsed_alias": "",
+                    "rationale": "",
+                    "caveat": "",
+                    "latency_ms": res.latency_ms,
+                    "tokens": res.tokens,
+                    "failed": True,
+                    "error": res.error or "",
+                }
+            else:
+                parsed_v = parse_final_vote_output(res.content, healthy_aliases)
+                v_rec = {
+                    "voter_seat_id": sid,
+                    "voter_name": seat["display_name"],
+                    "voter_model": seat["effective_model"],
+                    "ranking": parsed_v["ranking"],
+                    "scores_by_alias": {k: v.model_dump() for k, v in parsed_v["scores_by_alias"].items()},
+                    "endorsed_alias": parsed_v["endorsed_alias"],
+                    "rationale": parsed_v["rationale"],
+                    "caveat": parsed_v["caveat"],
+                    "latency_ms": res.latency_ms,
+                    "tokens": res.tokens,
+                    "failed": False,
+                    "error": "",
+                }
             await q_vote.put({"type": "vote_ready", "vote": v_rec})
             return v_rec
 
-        tasks_vote = [asyncio.create_task(_run_final_vote(i, s)) for i, s in enumerate(seats)]
+        tasks_vote = [asyncio.create_task(_run_final_vote(i, s)) for i, s in enumerate(healthy_seats)]
 
         async def _close_qvote() -> None:
             await asyncio.gather(*tasks_vote)
@@ -891,152 +1071,181 @@ async def run_deliberation_stream(
         await closer_vote
 
         session["final_votes"] = votes_list
-        final_rankings = [v["ranking"] for v in votes_list]
-        final_cmaps: List[Dict[str, CriteriaScores]] = []
-        for v in votes_list:
-            cmap = {alias: CriteriaScores(**sc) for alias, sc in v["scores_by_alias"].items()}
-            if not cmap:
-                for alias_idx, alias in enumerate(v["ranking"]):
-                    s_val = round(9.0 - alias_idx * 0.5, 1)
-                    cmap[alias] = CriteriaScores(logic=s_val, feasibility=s_val, risk_control=s_val, insight=s_val)
-            final_cmaps.append(cmap)
+        valid_votes = [v for v in votes_list if not v.get("failed") and v.get("ranking")]
+        if valid_votes:
+            final_rankings = [v["ranking"] for v in valid_votes]
+            final_cmaps: List[Dict[str, CriteriaScores]] = []
+            for v in valid_votes:
+                cmap = {alias: CriteriaScores(**sc) for alias, sc in v["scores_by_alias"].items()}
+                if not cmap:
+                    for alias_idx, alias in enumerate(v["ranking"]):
+                        s_val = round(9.0 - alias_idx * 0.5, 1)
+                        cmap[alias] = CriteriaScores(logic=s_val, feasibility=s_val, risk_control=s_val, insight=s_val)
+                final_cmaps.append(cmap)
 
-        final_scoreboard = compute_consensus_scoreboard(
-            aliases=ordered_aliases,
-            alias_to_seat=alias_to_seat,
-            rankings=final_rankings,
-            criteria_maps=final_cmaps,
-        )
-        session["final_scoreboard"] = final_scoreboard
-        session["metrics"]["convergence_curve"].append(
-            {
-                "stage": "终局表决",
-                "consensus_index": final_scoreboard["consensus_index"],
-                "kendalls_w": final_scoreboard["kendalls_w"],
-            }
-        )
-        storage.save_session_payload(session)
-        yield {"type": "scoreboard_update", "stage": "final", "scoreboard": final_scoreboard}
+            final_scoreboard = compute_consensus_scoreboard(
+                aliases=healthy_aliases,
+                alias_to_seat=alias_to_seat,
+                rankings=final_rankings,
+                criteria_maps=final_cmaps,
+            )
+            session["final_scoreboard"] = final_scoreboard
+            session["metrics"]["convergence_curve"].append(
+                {
+                    "stage": "终局表决",
+                    "consensus_index": final_scoreboard["consensus_index"],
+                    "kendalls_w": final_scoreboard["kendalls_w"],
+                }
+            )
+            storage.save_session_payload(session)
+            yield {"type": "scoreboard_update", "stage": "final", "scoreboard": final_scoreboard}
 
     # =========================================================================
-    # PHASE 5: CHIEF ARBITER OPTIMAL SYNTHESIS
+    # PHASE 5: PLAIN-SPOKEN FINAL SYNTHESIS (WITH LIVE ARBITER FAILOVER)
     # =========================================================================
     yield {
         "type": "phase_start",
         "phase": "synthesize",
-        "title": "阶段五 · 首席枢机裁决官综合最优解",
-        "subtitle": "汇总全链路独立方案、盲评质询、多轮交锋得失、Borda 共识权重与少数派保留条款，锻造《共同最优决策白皮书》。",
+        "title": "阶段五 · 综合结论与行动建议",
+        "subtitle": "汇总各位 AI 的核心判断、真实分歧与关键风险，生成直白好读的最终建议。",
     }
 
     top_row = (final_scoreboard.get("leaderboard") or [{}])[0]
-    winning_seat = next((s for s in seats if s["seat_id"] == top_row.get("seat_id")), seats[0])
+    winning_seat = next((s for s in healthy_seats if s["seat_id"] == top_row.get("seat_id")), healthy_seats[0])
+
+    candidates: List[Tuple[tuple, str]] = []
+    seen_cands: set[str] = set()
+
+    def _add_cand(ep_tuple: tuple, disp_name: str) -> None:
+        key = f"{ep_tuple[0]}|{ep_tuple[1]}|{ep_tuple[2]}"
+        if key in seen_cands:
+            return
+        seen_cands.add(key)
+        lbl = f"综合总结（{disp_name} · {ep_tuple[0]}）" if ep_tuple[0] != "demo" else f"综合总结（{disp_name}）"
+        candidates.append((ep_tuple, lbl))
+
     arb_prov_req = req.arbiter_provider or raw_settings.get("arbiter_provider") or "auto"
     arb_model_req = req.arbiter_model or raw_settings.get("arbiter_model") or "auto"
     if arb_prov_req == "auto" or not arb_prov_req:
-        arb_prov_req = winning_seat["provider"]
-        arb_model_req = winning_seat["model"]
+        _add_cand(resolved_endpoints[winning_seat["seat_id"]], winning_seat["display_name"])
+    else:
+        _add_cand(
+            resolve_effective_endpoint(arb_prov_req, arb_model_req, raw_settings, seat_index=0, bridge_hub=bridge_hub),
+            arb_model_req,
+        )
+    for s in healthy_seats:
+        _add_cand(resolved_endpoints[s["seat_id"]], s["display_name"])
 
-    arb_ep = resolve_effective_endpoint(
-        arb_prov_req, arb_model_req, raw_settings, seat_index=0, bridge_hub=bridge_hub
-    )
-    arbiter_label = (
-        f"首席枢机裁决官 ({winning_seat['display_name']} · {arb_ep[0]})"
-        if arb_ep[0] != "demo"
-        else f"首席枢机裁决官 ({winning_seat['display_name']} 综合席)"
-    )
-
-    q_syn_ev: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
-
-    async def _emit_syn_delta(delta: str) -> None:
-        await q_syn_ev.put({"type": "synthesis_stream", "delta": delta})
-
-    leaderboard_txt = "\n".join(
-        f"{i + 1}. 方案 {r['alias']}（{r['display_name']} / {r['stance_name']}）："
-        f"综合分 {r['composite_score']} | Borda {r['borda_points']} | 首选票 {r['first_place_votes']}"
-        for i, r in enumerate(final_scoreboard.get("leaderboard", []))
-    )
     evolved_txt = "\n\n---\n\n".join(
-        f"### 方案 {a}（{alias_to_seat[a]['display_name']} · {alias_to_seat[a]['stance_name']}）终版主张\n"
-        f"{latest_proposals_by_alias[a]}"
-        for a in ordered_aliases
+        f"### 方案 {a}（{alias_to_seat[a]['display_name']} · {alias_to_seat[a]['stance_name']}）\n{latest_proposals_by_alias[a]}"
+        for a in healthy_aliases
     )
-    caveats_txt = "\n".join(
-        f"- {v['voter_name']} 保留前提：{v['caveat']}"
-        for v in (session.get("final_votes") or [])
-        if v.get("caveat")
-    )
-    flaws_txt = "\n".join(
-        f"- 针对方案 {c['target_alias']}：{c['flaw']}"
-        for rev in reviews_list
-        for c in rev["critiques"][:2]
+    critique_lines = [
+        f"- 评方案 {c['target_alias']}：优点「{c.get('merit', '')}」；批评「{c['flaw']}」"
+        for rev in valid_reviews
+        for c in rev["critiques"]
         if c.get("flaw")
-    )
+    ]
+    vote_lines = [
+        f"- {v['voter_name']} 首推方案 {v['endorsed_alias']}：{v['rationale']}（提醒：{v.get('caveat', '')}）"
+        for v in (session.get("final_votes") or [])
+        if not v.get("failed") and v.get("rationale")
+    ]
 
     arb_sys_prompt = (
-        "你是『枢机 (Agora Council)』的首席裁决官。多位主流大模型已经完成了独立立论、匿名交叉质询、多轮反驳演进与博达投票。\n"
-        "你的使命不是简单拼接各方观点，而是站在最高决策者高度，去伪存真、调和结构性矛盾，给出一份真正可拍板、可落地的《共同最优决策白皮书》。\n"
-        "请严格包含以下六个 Markdown 二级/三级章节：\n"
-        "1. 核心裁决结论（Executive Verdict：旗帜鲜明给出最优拍板结论，绝不模棱两可）\n"
-        "2. 共同最优解完整方案（融合胜出方案骨架与互补机制的完整解法）\n"
-        "3. 思想碰撞演进脉络（用表格展示：核心争论点 | 单一视角盲区 | 多轮辩论后的修正共识）\n"
-        "4. 风险矩阵与红队熔断预案（列出 2-3 个关键风险及量化熔断红线）\n"
-        "5. 少数派保留意见与结论反转条件（明确在什么边界条件变化下，最优解会反转）\n"
-        "6. 分阶段行动路线图（即刻可执行的 Step 1 / Step 2 / Step 3）"
+        "你是一位清醒、靠谱、说人话的决策顾问。多位 AI 刚才围绕用户的问题各自发表了观点并互相挑刺修正。"
+        "请你汇总整场讨论的真实精华，给用户写一份直接好读、马上能派上用场的最终建议。\n"
+        f"{PLAIN_STYLE_RULE}\n"
+        "要求：\n"
+        "- 必须完全基于前面几位 AI 的真实讨论和用户给出的具体条件来写，严禁编造前面没提过的数据或套用空洞模板。\n"
+        "- 请严格用以下五个 Markdown 三级标题组织内容（全文控制在 700–1200 字，简洁有力）：\n"
+        "### 一、直接结论（先用 2–3 句话直接说清建议怎么选、前提是什么，不要绕弯子）\n"
+        "### 二、核心理由与权衡（紧扣用户的具体条件算清关键账，分点说明）\n"
+        "### 三、几位 AI 的主要分歧与互相纠偏（如实还原谁和谁观点不同、谁指出了谁的盲区）\n"
+        "### 四、最大风险与结论反转条件（说清最容易踩的坑，以及出现什么具体信号时应该反过来选）\n"
+        "### 五、接下来可以立刻做的事（给出 3–5 条贴合用户时间节点的具体行动清单）"
     )
-    arb_usr_prompt = (
-        f"【原始重大决策命题】\n{req.question}\n\n"
-        + (f"【补充约束与背景】\n{effective_context}\n\n" if effective_context else "")
-        + f"【共识统计指标】\n共识指数：{final_scoreboard['consensus_index']}% ({final_scoreboard['consensus_label']})，"
-        f"Kendall's W 协同系数：{final_scoreboard['kendalls_w']}\n{leaderboard_txt}\n\n"
-        f"【各席位演进后终版方案】\n{evolved_txt}\n\n"
-        f"【交叉质询暴露的关键盲点】\n{flaws_txt}\n\n"
-        + (f"【表决委员附带的保留条件】\n{caveats_txt}\n\n" if caveats_txt else "")
-        + "请输出最终《共同最优决策白皮书》："
+    usr_parts = [f"【用户的问题】\n{req.question}"]
+    if effective_context:
+        usr_parts.append(f"【用户的具体背景与限制条件】\n{effective_context}")
+    usr_parts.append(
+        f"【方案排序一致度】{final_scoreboard['consensus_index']}%（仅反映各席对哪份草稿最完整的排序分歧，请结合各方实际结论判断真实共识）"
     )
+    usr_parts.append(f"【各位 AI 的终版观点】\n{evolved_txt}")
+    if critique_lines:
+        usr_parts.append("【匿名互评中的关键挑刺】\n" + "\n".join(critique_lines))
+    if rebuttal_highlights:
+        usr_parts.append("【交锋中各方的反驳与吸收】\n" + "\n".join(rebuttal_highlights))
+    if vote_lines:
+        usr_parts.append("【终局投票理由与提醒】\n" + "\n".join(vote_lines))
+    if failed_notes:
+        usr_parts.append("【注：以下模型本次调用失败未计入】\n" + "\n".join(failed_notes))
+    usr_parts.append("请输出最终综合建议：")
+    arb_usr_prompt = "\n\n".join(usr_parts)
 
-    async def _run_arbiter() -> LLMCallResult:
-        res = await _execute_model_turn(
-            ep=arb_ep,
-            seat_id="arbiter",
-            seat_name=winning_seat["display_name"],
-            phase_label="阶段五 · 首席枢机终审裁决",
-            system_prompt=arb_sys_prompt,
-            user_prompt=arb_usr_prompt,
-            temperature=0.4,
-            max_tokens=2800,
-            demo_fn=lambda: generate_demo_synthesis(req.question, effective_context, final_scoreboard),
-            event_queue=q_syn_ev,
-            on_chunk=_emit_syn_delta,
-            bridge_hub=bridge_hub,
-            relay_broker=relay_broker,
-            annotate_fallback=True,
-        )
-        await q_syn_ev.put(None)
-        return res
+    arb_res = LLMCallResult(content="", error="未执行")
+    chosen_ep, chosen_label = candidates[0]
 
-    arb_task = asyncio.create_task(_run_arbiter())
-    while True:
-        ev = await q_syn_ev.get()
-        if ev is None:
+    for cand_ep, cand_label in candidates:
+        chosen_ep, chosen_label = cand_ep, cand_label
+        q_syn_ev: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+        async def _emit_syn_delta(delta: str) -> None:
+            await q_syn_ev.put({"type": "synthesis_stream", "delta": delta})
+
+        async def _run_arbiter(ep_val: tuple = cand_ep) -> LLMCallResult:
+            res = await _execute_model_turn(
+                ep=ep_val,
+                seat_id="arbiter",
+                seat_name=winning_seat["display_name"],
+                phase_label="阶段五 · 综合最终建议",
+                system_prompt=arb_sys_prompt,
+                user_prompt=arb_usr_prompt,
+                temperature=0.4,
+                max_tokens=6144,
+                demo_fn=lambda: generate_demo_synthesis(req.question, effective_context, final_scoreboard),
+                event_queue=q_syn_ev,
+                on_chunk=_emit_syn_delta,
+                bridge_hub=bridge_hub,
+                relay_broker=relay_broker,
+            )
+            await q_syn_ev.put(None)
+            return res
+
+        arb_task = asyncio.create_task(_run_arbiter())
+        while True:
+            ev = await q_syn_ev.get()
+            if ev is None:
+                break
+            yield ev
+        arb_res = await arb_task
+        if not arb_res.error and arb_res.content.strip():
             break
-        yield ev
-    arb_res = await arb_task
 
     cleaned_syn, syn_reasoning = strip_reasoning_blocks(arb_res.content)
+    final_syn_text = (cleaned_syn or arb_res.content).strip()
+    syn_failed = bool(arb_res.error) or not final_syn_text
+    if syn_failed:
+        final_syn_text = (
+            f"### 最终汇总阶段调用失败\n\n汇总模型均返回异常（最后一次错误：`{arb_res.error or '未知错误'}`），"
+            "系统未用模板内容冒充综合结论。你可以直接查看下方各位 AI 已生成的真实观点与互评记录，或稍后重试。"
+        )
     total_tokens += arb_res.tokens
     total_calls += 1
 
     synthesis_record = {
-        "arbiter_name": arbiter_label,
-        "provider": arb_ep[0],
-        "model": arb_ep[1],
-        "content": cleaned_syn or arb_res.content,
+        "arbiter_name": chosen_label,
+        "provider": chosen_ep[0],
+        "model": chosen_ep[1],
+        "content": final_syn_text,
         "reasoning": arb_res.reasoning or syn_reasoning,
         "latency_ms": arb_res.latency_ms,
         "tokens": arb_res.tokens,
+        "failed": syn_failed,
+        "error": arb_res.error or "",
     }
     session["synthesis"] = synthesis_record
-    session["status"] = "completed"
+    session["status"] = "partial_error" if syn_failed else "completed"
     duration_sec = round(time.perf_counter() - t_start, 2)
     session["metrics"]["total_tokens"] = total_tokens
     session["metrics"]["total_calls"] = total_calls

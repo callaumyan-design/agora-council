@@ -160,8 +160,8 @@ def parse_peer_review_output(
                         risk_control=derived,
                         insight=derived,
                     ),
-                    merit="具备结构化分析视角",
-                    flaw="部分边界假设仍需进一步验证",
+                    merit="思路比较清晰，给出了一定判断依据",
+                    flaw="部分前提条件还需结合实际情况进一步核实",
                 )
             )
 
@@ -191,8 +191,8 @@ def parse_rebuttal_output(raw_text: str) -> Dict[str, Any]:
 
     return {
         "stance_action": "INTEGRATE",
-        "key_rebuttal": "针对同行质询进行了关键假设澄清与反驳。",
-        "concessions": "吸收了其他方案在风险缓释与执行节奏上的互补建议。",
+        "key_rebuttal": "",
+        "concessions": "",
         "refined_proposal": cleaned,
         "confidence": 80,
     }

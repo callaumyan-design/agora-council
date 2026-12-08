@@ -79,8 +79,8 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	var healthObj map[string]any
 	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
 	resHealth.Body.Close()
-	if healthObj["version"] != "2.3.1" {
-		t.Fatalf("expected version 2.3.1, got %v", healthObj["version"])
+	if healthObj["version"] != "2.4.0" {
+		t.Fatalf("expected version 2.4.0, got %v", healthObj["version"])
 	}
 	if _, ok := healthObj["desktop_app"]; !ok {
 		t.Fatalf("health response missing desktop_app field")
@@ -222,5 +222,44 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	resCodex.Body.Close()
 	if !codexObj.OK || codexObj.Source != "codex_cache" || len(codexObj.Models) < 2 {
 		t.Fatalf("expected codex_cache models, got %+v", codexObj)
+	}
+
+	// 7. Verify live model failure NEVER injects fake demo prose (honest error surfaced instead)
+	failAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream gateway error", http.StatusBadGateway)
+	}))
+	defer failAPI.Close()
+
+	liveSetBody, _ := json.Marshal(map[string]any{
+		"force_demo_mode": false,
+		"custom_base_url": failAPI.URL + "/v1",
+	})
+	reqLiveSet, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", bytes.NewReader(liveSetBody))
+	resLiveSet, err := http.DefaultClient.Do(reqLiveSet)
+	if err != nil || resLiveSet.StatusCode != 200 {
+		t.Fatalf("PUT live settings failed: %v", err)
+	}
+	resLiveSet.Body.Close()
+
+	liveDelibBody, _ := json.Marshal(map[string]any{
+		"question": "硕士毕业应该读博还是尽快工作？",
+		"mode":     "fast_council",
+		"seats": []map[string]any{
+			{"seat_id": "s1", "display_name": "M1", "provider": "custom", "model": "m1", "stance_id": "first_principles"},
+			{"seat_id": "s2", "display_name": "M2", "provider": "custom", "model": "m2", "stance_id": "devils_advocate"},
+		},
+	})
+	resFailStream, err := http.Post(ts.URL+"/api/deliberate/stream", "application/json", bytes.NewReader(liveDelibBody))
+	if err != nil || resFailStream.StatusCode != 200 {
+		t.Fatalf("live fail SSE stream failed: %v", err)
+	}
+	failStreamBytes, _ := io.ReadAll(resFailStream.Body)
+	resFailStream.Body.Close()
+	failTxt := string(failStreamBytes)
+	if !strings.Contains(failTxt, `"failed":true`) {
+		t.Fatalf("expected honest failed:true marker on failed live model, got: %s", failTxt[:min(500, len(failTxt))])
+	}
+	if strings.Contains(failTxt, "杠铃策略") || strings.Contains(failTxt, "唯一直接负责人") {
+		t.Fatalf("live failure polluted output with fake demo prose!")
 	}
 }

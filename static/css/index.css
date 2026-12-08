@@ -1101,6 +1101,16 @@ button {
   background: var(--bg-subtle);
 }
 
+.md-prose a {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-prose a:hover {
+  opacity: 0.82;
+}
+
 .md-prose hr {
   border: none;
   border-top: 1px solid var(--border-subtle);
@@ -1950,6 +1960,66 @@ button {
   background: var(--bg-elevated);
   font-family: var(--font-mono);
   font-size: 12px;
+}
+
+.btn-stop-delib {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(185, 28, 28, 0.35);
+  background: rgba(185, 28, 28, 0.08);
+  color: var(--status-danger, #b91c1c);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.btn-stop-delib:hover {
+  background: rgba(185, 28, 28, 0.16);
+  border-color: rgba(185, 28, 28, 0.55);
+}
+
+.phase-status-note {
+  margin: -10px 0 18px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 13px;
+}
+
+.phase-status-note.warn {
+  border-color: rgba(180, 83, 9, 0.32);
+  background: rgba(180, 83, 9, 0.08);
+  color: var(--accent-warm);
+}
+
+.delib-card-waiting {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.delib-card-error {
+  border-color: rgba(185, 28, 28, 0.35);
+  background: rgba(185, 28, 28, 0.04);
+}
+
+.delib-error-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(185, 28, 28, 0.08);
+  color: var(--status-danger, #b91c1c);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.stance-action-tag.ERROR {
+  background: rgba(185, 28, 28, 0.12);
+  color: var(--status-danger, #b91c1c);
 }
 
 @media (max-width: 960px) {

@@ -74,13 +74,17 @@
   - 同时提供终端单文件二进制：[`agoracouncil-macos-arm64`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-arm64) 与 [`agoracouncil-macos-intel`](https://github.com/callaumyan-design/agora-council/releases/latest/download/agoracouncil-macos-intel)。
 - **一键重构建全平台发行包**：执行 `./build_mac.sh` 或 `./build_exe.sh`。
 
-### 简洁工作台体验（v2.3.1）
+### 简洁工作台体验与真实讨论质量优化（v2.4.0）
 
+- **说人话、讲具体的真实多 AI 讨论体验**：
+  - 全面重写分工、独立观点、匿名挑刺、回应修正与综合总结提示词：强制紧扣用户具体背景与数字说大白话，杜绝无关的抽象商学院/互联网黑话；默认交锋轮数精简为 **1 轮**，兼顾深度与效率。
+  - **零模板污染与诚实报错**：真实模型调用失败、超时或手动停止时，绝不再偷偷塞入演示沙盒模板文字冒充真实回复；支持单席失败优雅降级、汇总模型自动故障转移、10 秒 SSE 心跳保活以及顶部「■ 停止讨论」一键中断。
+  - **推理模型与本机 CLI 深度适配**：修复 `agy` CLI 传参方式（直接通过 `-p` 传递完整提示词），并将 OpenAI 兼容接口 `max_tokens` 下限提升至 8192，彻底解决思考模型（如 `qwen4-max`）正文截断或空输出问题。
 - **全渠道实时获取模型列表 + 按需激活**：不再依赖硬编码静态列表。
   - **本机订阅直连**：Antigravity (`agy`) 自动执行 `agy models` 实时获取最新模型（如 Gemini 4 / Claude 5.5 系列）；ChatGPT (`codex`) 自动读取本机 `~/.codex/models_cache.json`；Claude Code 自动读取本机配置与最新别名。
   - **云端 API / 本地 Ollama / 自定义网关**：点击「获取模型」实时拉取 `/models`（Anthropic `/v1/models`、Gemini `/v1beta/models`、Ollama `/api/tags` 等），支持搜索、隐藏/非对话模型过滤、一键激活与手动添加模型 ID。
 - **主界面只外显有效且已激活的 AI**：议事台参会区彻底告别未配置的灰色模型堆砌，只展示当前真正可用并已激活的模型（已检出的本机订阅 + 设置页激活的云端/本地模型），零配置或单模型场景均有清晰的引导与同模型多视角分身支持。
-- **默认自动职责分配**：勾选参会 AI 后默认开启「自动分配职责」，系统会结合具体议题与各模型特性自动分派互不重叠的思辨视角（也可随时切回手动指定）。
+- **默认自动职责分配**：勾选参会 AI 后默认开启「自动分配职责」，系统会结合具体议题与各模型特性自动分派互不重叠的分析视角（优先使用快速接口分工并即时呈现页面，也可随时切回手动指定）。
 - **独立「模型与连接设置」页面**：本机应用路径支持手动填写 + 系统原生文件选择框「浏览…」+ 一键实测；云端 API、Ollama / 自定义网关与高级 Bridge/MCP 分区清晰收纳。
 
 ### 方式一：一键脚本启动（macOS / Linux / Windows 源码版）

@@ -490,12 +490,33 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         return Response(content=raw_bytes, media_type="application/json; charset=utf-8", headers=headers)
 
     async def _sse_wrap(gen: AsyncGenerator[Dict[str, Any], None]) -> AsyncGenerator[str, None]:
+        next_task: Optional[asyncio.Task[Any]] = None
         try:
-            async for event in gen:
+            while True:
+                if next_task is None:
+                    next_task = asyncio.create_task(gen.__anext__())
+                done, _ = await asyncio.wait({next_task}, timeout=10.0)
+                if not done:
+                    yield ": keepalive\n\n"
+                    continue
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    next_task = None
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except asyncio.CancelledError:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+            await gen.aclose()
+            raise
         except Exception as exc:
             err_pkt = {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
             yield f"data: {json.dumps(err_pkt, ensure_ascii=False)}\n\n"
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
         yield "data: [DONE]\n\n"
 
     @app.post("/api/deliberate/stream")

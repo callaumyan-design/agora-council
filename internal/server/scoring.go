@@ -240,8 +240,8 @@ func ParsePeerReviewOutput(rawText string, validAliases []string) ([]PeerTargetC
 			ordered = append(ordered, PeerTargetCritique{
 				TargetAlias: alias,
 				Scores:      CriteriaScores{Logic: derived, Feasibility: derived, RiskControl: derived, Insight: derived},
-				Merit:       "具备结构化分析视角",
-				Flaw:        "部分边界假设仍需进一步验证",
+				Merit:       "思路比较清晰，给出了一定判断依据",
+				Flaw:        "部分前提条件还需结合实际情况进一步核实",
 			})
 		}
 	}
@@ -293,10 +293,10 @@ func ParseRebuttalOutput(rawText string) ParsedRebuttal {
 	}
 	return ParsedRebuttal{
 		StanceAction:    "INTEGRATE",
-		KeyRebuttal:     "针对同行质询进行了关键假设澄清与反驳。",
-		Concessions:     "吸收了其他方案在风险缓释与执行节奏上的互补建议。",
+		KeyRebuttal:     "",
+		Concessions:     "",
 		RefinedProposal: cleaned,
-		Confidence:      82,
+		Confidence:      80,
 	}
 }
 

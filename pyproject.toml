@@ -1,6 +1,6 @@
 [project]
 name = "agora-council"
-version = "2.3.1"
+version = "2.4.0"
 description = "枢机 (Agora Council) — 主流多模型协同思辨、匿名交叉质询、多轮博弈与最优决策系统"
 readme = "README.md"
 requires-python = ">=3.10"
