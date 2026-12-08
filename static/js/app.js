@@ -94,6 +94,12 @@ const PROVIDER_SHORT_LABELS = {
   demo: "沙盒",
 };
 
+const SUB_CHIP_TAGS = {
+  chatgpt_sub: "Codex",
+  claude_sub: "Claude",
+  antigravity_sub: "Antigravity",
+};
+
 const el = (id) => document.getElementById(id);
 
 async function copyTextSafe(text, btnNode, doneLabel = "已复制 ✓") {
@@ -118,11 +124,22 @@ async function copyTextSafe(text, btnNode, doneLabel = "已复制 ✓") {
 
 function hydrateCachedModelsFromSettings() {
   const fetched = state.settings?.fetched_models || {};
+  const labels = state.settings?.model_labels || {};
   for (const [pid, ids] of Object.entries(fetched)) {
     if (!state.liveModelCatalog[pid] && Array.isArray(ids) && ids.length > 0) {
-      state.liveModelCatalog[pid] = ids.map((id) => ({ id, name: id, is_chat: true }));
+      state.liveModelCatalog[pid] = ids.map((id) => ({ id, name: labels[id] || id, is_chat: true }));
     }
   }
+}
+
+function getFriendlyModelLabel(pid, modelId) {
+  if (modelId === "default") return "订阅默认模型";
+  const inLive = (state.liveModelCatalog[pid] || []).find((m) => m.id === modelId);
+  if (inLive && inLive.name && inLive.name !== modelId) return inLive.name;
+  const saved = state.settings?.model_labels?.[modelId];
+  if (saved) return saved;
+  if (modelId.includes("/")) return modelId.split("/").pop();
+  return modelId;
 }
 
 async function init() {
@@ -193,13 +210,10 @@ function getEnabledModelsForProvider(pid) {
 
 function formatModelDisplayName(pid, modelId) {
   if (LOCAL_SUB_IDS.includes(pid)) {
-    const base = PROVIDER_SHORT_LABELS[pid] || pid;
-    return modelId === "default" ? base : `${base} (${modelId})`;
+    if (modelId === "default") return PROVIDER_SHORT_LABELS[pid] || pid;
+    return getFriendlyModelLabel(pid, modelId);
   }
-  if (modelId.includes("/")) {
-    return modelId.split("/").pop();
-  }
-  return modelId;
+  return getFriendlyModelLabel(pid, modelId);
 }
 
 /**
@@ -225,7 +239,7 @@ function getAvailableValidModels() {
         display_name: formatModelDisplayName(subId, mid),
         provider: subId,
         model: mid,
-        tag: "本机",
+        tag: mid === "default" ? "本机" : (SUB_CHIP_TAGS[subId] || "本机"),
       });
     }
   }
@@ -372,6 +386,26 @@ async function openSettingsPage() {
     // Keep cached subStatus
   }
   renderSettingsPage();
+
+  // Quietly auto-discover real models for installed local subscriptions that haven't been fetched yet
+  const subs = state.subStatus?.subscriptions || {};
+  for (const subId of LOCAL_SUB_IDS) {
+    const info = subs[subId];
+    if ((info?.installed || info?.bridged) && !(state.liveModelCatalog[subId]?.length > 1)) {
+      fetchProviderModels({ provider: subId })
+        .then(async (res) => {
+          if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
+            state.liveModelCatalog[subId] = res.models;
+            state.settings = await fetchSettings();
+            hydrateCachedModelsFromSettings();
+            if (state.currentView === "settings") {
+              renderProviderModelSlot(subId);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }
 }
 
 function bindStaticEvents() {
@@ -1615,10 +1649,12 @@ async function handleFetchModelsForProvider(pid, btnNode, extraParams = {}) {
     btnNode.textContent = "拉取中…";
   }
   try {
-    // If user typed a new API key or custom/ollama URL before clicking "获取模型", auto-save it first so configured=true!
     const autoSaveDelta = {};
     if (extraParams.api_key) {
       autoSaveDelta.keys = { [pid]: extraParams.api_key };
+    }
+    if (extraParams.binary_path !== undefined && LOCAL_SUB_IDS.includes(pid)) {
+      autoSaveDelta.cli_paths = { [pid]: extraParams.binary_path };
     }
     if (pid === "custom" && extraParams.base_url) {
       autoSaveDelta.custom_base_url = extraParams.base_url;
@@ -1635,10 +1671,10 @@ async function handleFetchModelsForProvider(pid, btnNode, extraParams = {}) {
       provider: pid,
       api_key: extraParams.api_key,
       base_url: extraParams.base_url,
+      binary_path: extraParams.binary_path,
     });
     if (!res.ok) {
       el("settings-save-feedback").textContent = `✕ ${PROVIDER_SHORT_LABELS[pid] || pid}: ${res.message}`;
-      // Still open drawer so user can add manual model IDs even if /models is unsupported
       state.openModelDrawers.add(pid);
       renderProviderModelSlot(pid);
       return;
@@ -1679,8 +1715,8 @@ function renderProviderModelSlot(pid) {
       <div class="enabled-models-strip">
         <span style="font-size:11.5px;color:var(--ink-muted);">已激活：</span>
         ${enabled.map((m) => `
-          <span class="enabled-model-pill">
-            <span>${escapeHtml(m)}</span>
+          <span class="enabled-model-pill" title="${escapeHtml(m)}">
+            <span>${escapeHtml(getFriendlyModelLabel(pid, m))}</span>
             <button type="button" data-deact-model="${escapeHtml(m)}" title="取消激活">✕</button>
           </span>
         `).join("")}
@@ -1707,10 +1743,10 @@ function renderProviderModelSlot(pid) {
     drawerHtml = `
       <div class="model-drawer">
         <div class="model-drawer-toolbar">
-          <input type="text" data-model-search value="${escapeHtml(state.modelSearchTerms[pid] || "")}" placeholder="搜索模型（如 claude / gpt / gemini / deepseek）…" />
+          <input type="text" data-model-search value="${escapeHtml(state.modelSearchTerms[pid] || "")}" placeholder="搜索模型（如 gemini / claude / gpt / deepseek）…" />
           <label class="inline-check-label" style="font-size:11.5px;color:var(--ink-muted);">
             <input type="checkbox" data-model-show-all ${showAll ? "checked" : ""} />
-            <span>含非对话模型</span>
+            <span>含隐藏/非对话模型</span>
           </label>
           <button type="button" class="btn-secondary" data-close-drawer style="padding:3px 8px;font-size:11.5px;">收起</button>
         </div>
@@ -1718,14 +1754,15 @@ function renderProviderModelSlot(pid) {
           ${visible.length > 0
             ? visible.map((m) => {
                 const act = enabledSet.has(m.id);
+                const label = (m.name && m.name !== m.id) ? m.name : m.id;
                 return `
-                  <button type="button" class="model-toggle-chip ${act ? "active" : ""}" data-toggle-model="${escapeHtml(m.id)}" title="${escapeHtml(m.name || m.id)}">
+                  <button type="button" class="model-toggle-chip ${act ? "active" : ""}" data-toggle-model="${escapeHtml(m.id)}" title="${escapeHtml(m.id)}">
                     <span>${act ? "✓" : "＋"}</span>
-                    <span>${escapeHtml(m.id)}</span>
+                    <span>${escapeHtml(label)}</span>
                   </button>
                 `;
               }).join("")
-            : `<span style="font-size:12px;color:var(--ink-muted);">${catalog.length === 0 ? "暂无拉取到的模型，可在下方直接手动输入模型 ID 添加。" : "无匹配结果，请尝试更换搜索词或勾选「含非对话模型」。"}</span>`
+            : `<span style="font-size:12px;color:var(--ink-muted);">${catalog.length === 0 ? "暂无拉取到的模型，可在下方直接手动输入模型 ID 添加。" : "无匹配结果，请尝试更换搜索词或勾选「含隐藏/非对话模型」。"}</span>`
           }
           ${filtered.length > visible.length ? `<span style="font-size:11.5px;color:var(--ink-muted);width:100%;">仅展示前 ${visible.length} 项（共 ${filtered.length} 项），请输入关键词筛选…</span>` : ""}
         </div>
@@ -1803,7 +1840,6 @@ function renderSubscriptionCards() {
   el("subscription-cards-list").innerHTML = Object.values(subs)
     .map((info) => {
       const isReady = info.installed || info.bridged;
-      const enabled = getEnabledModelsForProvider(info.id);
       const statusText = info.installed
         ? `● 本机已就绪 (${info.binary_name})`
         : info.bridged
@@ -1812,23 +1848,6 @@ function renderSubscriptionCards() {
 
       const detectedNote = info.binary_path
         ? `<div style="font-size:11.5px;color:var(--ink-muted);font-family:var(--font-mono);word-break:break-all;">自动检测路径：${escapeHtml(info.binary_path)} ${info.version ? `(${escapeHtml(info.version)})` : ""}</div>`
-        : "";
-
-      const activePills = isReady
-        ? `
-          <div class="enabled-models-strip">
-            <span style="font-size:11.5px;color:var(--ink-muted);">已激活：</span>
-            ${enabled.length > 0
-              ? enabled.map((m) => `
-                  <span class="enabled-model-pill">
-                    <span>${m === "default" ? "订阅默认模型" : escapeHtml(m)}</span>
-                    <button type="button" data-sub-deact="${escapeHtml(info.id)}" data-sub-mod="${escapeHtml(m)}" title="停用">✕</button>
-                  </span>
-                `).join("")
-              : `<button type="button" class="link-subtle-btn" data-sub-enable-default="${escapeHtml(info.id)}">＋ 重新启用默认订阅模型</button>`
-            }
-          </div>
-        `
         : "";
 
       return `
@@ -1847,21 +1866,18 @@ function renderSubscriptionCards() {
               placeholder="留空自动搜索，或手动填写/选择本地可执行文件路径（如 C:\\...\\codex.cmd）"
             />
             <button type="button" class="btn-secondary" data-pick-cli="${escapeHtml(info.id)}">浏览…</button>
+            <button type="button" class="btn-secondary" data-fetch-sub-models="${escapeHtml(info.id)}">获取模型</button>
             <button type="button" class="btn-secondary" data-test-sub="${escapeHtml(info.id)}">测试</button>
           </div>
-          ${activePills}
+          <div id="provider-models-slot-${escapeHtml(info.id)}"></div>
           <div class="sub-card-feedback" data-sub-fb="${escapeHtml(info.id)}"></div>
           <details class="sub-install-details">
-            <summary>安装命令 / 手动指定订阅模型 ID（可选）</summary>
+            <summary>查看安装与登录命令</summary>
             <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
               <div style="font-size:12px;color:var(--ink-secondary);">${escapeHtml(info.login_hint)}</div>
               <div class="code-cmd-bar">
                 <code>${escapeHtml(info.install_cmd)}</code>
                 <button type="button" class="btn-secondary" data-copy-subcmd="${escapeHtml(info.install_cmd)}" style="padding:2px 8px;font-size:11px;">复制</button>
-              </div>
-              <div class="model-manual-add" style="border-top:none;padding-top:2px;">
-                <input type="text" data-sub-add-input="${escapeHtml(info.id)}" placeholder="可选：添加指定 CLI 模型 ID（如 o3 / sonnet / gemini-2.5-pro）" />
-                <button type="button" class="btn-secondary" data-sub-add-btn="${escapeHtml(info.id)}" style="padding:4px 10px;font-size:12px;">激活</button>
               </div>
             </div>
           </details>
@@ -1870,26 +1886,17 @@ function renderSubscriptionCards() {
     })
     .join("");
 
-  el("subscription-cards-list").querySelectorAll("[data-sub-deact]").forEach((btn) => {
-    btn.addEventListener("click", () => toggleProviderModelActivation(btn.dataset.subDeact, btn.dataset.subMod));
-  });
-  el("subscription-cards-list").querySelectorAll("[data-sub-enable-default]").forEach((btn) => {
-    btn.addEventListener("click", () => toggleProviderModelActivation(btn.dataset.subEnableDefault, "default"));
-  });
-  el("subscription-cards-list").querySelectorAll("[data-sub-add-btn]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const sid = btn.dataset.subAddBtn;
-      const inp = document.querySelector(`[data-sub-add-input="${sid}"]`);
-      const mid = inp ? inp.value.trim() : "";
-      if (!mid) return;
-      const cur = [...getEnabledModelsForProvider(sid)];
-      if (!cur.includes(mid)) {
-        cur.push(mid);
-        state.settings = await saveSettings({ enabled_models: { [sid]: cur } });
-        updateEngineStatusPill();
-        renderSubscriptionCards();
-      }
-      el("settings-save-feedback").textContent = `✓ 已激活订阅模型 ${mid}`;
+  for (const info of Object.values(subs)) {
+    renderProviderModelSlot(info.id);
+  }
+
+  el("subscription-cards-list").querySelectorAll("[data-fetch-sub-models]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const subId = btn.dataset.fetchSubModels;
+      const inp = document.querySelector(`[data-cli-path="${subId}"]`);
+      handleFetchModelsForProvider(subId, btn, {
+        binary_path: inp ? inp.value.trim() : "",
+      });
     });
   });
 

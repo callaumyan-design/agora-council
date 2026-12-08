@@ -491,21 +491,16 @@ async def fetch_provider_models(
     provider: str,
     api_key: str = "",
     base_url: str = "",
+    binary_path: str = "",
 ) -> Dict[str, Any]:
-    """Fetch live model catalog from the provider's /models (or Ollama /api/tags) endpoint."""
+    """Fetch live model catalog from the provider's /models, Ollama /api/tags, or local subscription CLI."""
     meta = PROVIDER_CATALOG.get(provider, PROVIDER_CATALOG["custom"])
     protocol = meta.get("protocol", "openai")
 
     if protocol == "subscription_cli":
-        hints = [m for m in (meta.get("recommended_models") or []) if m != "default"]
-        models = [{"id": "default", "name": "订阅默认模型 (自动)", "is_chat": True}]
-        models.extend({"id": h, "name": f"{h} (CLI 指定)", "is_chat": True} for h in hints)
-        return {
-            "ok": True,
-            "models": models,
-            "message": "本机订阅默认使用账号当前最佳模型，也可手动添加 CLI 支持的模型 ID。",
-            "source": "cli_default",
-        }
+        from .local_cli import discover_subscription_models
+
+        return await discover_subscription_models(provider, custom_binary_path=binary_path)
 
     if protocol == "manual_relay":
         models = [

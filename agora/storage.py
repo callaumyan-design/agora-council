@@ -141,6 +141,7 @@ class AgoraStorage:
             "cli_paths": self._get_kv("cli_paths", {}) or {},
             "enabled_models": self._get_kv("enabled_models", {}) or {},
             "fetched_models": self._get_kv("fetched_models", {}) or {},
+            "model_labels": self._get_kv("model_labels", {}) or {},
             "custom_base_url": self._get_kv(
                 "custom_base_url",
                 os.environ.get("CUSTOM_OPENAI_BASE_URL", ""),
@@ -221,6 +222,7 @@ class AgoraStorage:
             "cli_paths": cli_paths,
             "enabled_models": raw["enabled_models"],
             "fetched_models": raw["fetched_models"],
+            "model_labels": raw["model_labels"],
             "custom_base_url": raw["custom_base_url"],
             "custom_model_hint": raw["custom_model_hint"],
             "ollama_base_url": raw["ollama_base_url"],
@@ -275,6 +277,15 @@ class AgoraStorage:
                             dedup.append(mid)
                     cur_map[pid] = dedup
                 self._set_kv(map_key, cur_map)
+
+        if "model_labels" in update and isinstance(update["model_labels"], dict):
+            cur_labels: Dict[str, str] = self._get_kv("model_labels", {}) or {}
+            for mid, label in update["model_labels"].items():
+                k = str(mid or "").strip()
+                v = str(label or "").strip()
+                if k and v:
+                    cur_labels[k] = v
+            self._set_kv("model_labels", cur_labels)
 
         for field in (
             "custom_base_url",

@@ -399,6 +399,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
         raw = storage.get_settings_raw()
         eff_key = (req.api_key or "").strip() or raw["keys"].get(req.provider, "")
         eff_url = (req.base_url or "").strip()
+        eff_bin = (req.binary_path or "").strip() or (raw.get("cli_paths") or {}).get(req.provider, "")
         if not eff_url:
             if req.provider == "ollama":
                 eff_url = raw.get("ollama_base_url", "")
@@ -408,10 +409,19 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             provider=req.provider,
             api_key=eff_key,
             base_url=eff_url,
+            binary_path=eff_bin,
         )
         if result.get("ok") and result.get("models"):
             cached_ids = [m["id"] for m in result["models"]][:400]
-            storage.update_settings({"fetched_models": {req.provider: cached_ids}}, bridge_hub=bridge_hub)
+            labels_delta = {
+                m["id"]: m["name"]
+                for m in result["models"][:400]
+                if m.get("name") and m["name"] != m["id"]
+            }
+            update_delta: Dict[str, Any] = {"fetched_models": {req.provider: cached_ids}}
+            if labels_delta:
+                update_delta["model_labels"] = labels_delta
+            storage.update_settings(update_delta, bridge_hub=bridge_hub)
         return result
 
     @app.post("/api/providers/test")

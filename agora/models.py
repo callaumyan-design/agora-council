@@ -132,6 +132,7 @@ class ProviderKeyUpdate(BaseModel):
     cli_paths: Optional[Dict[str, str]] = Field(default=None, description="Custom executable paths for chatgpt_sub, claude_sub, antigravity_sub")
     enabled_models: Optional[Dict[str, List[str]]] = Field(default=None, description="Provider ID -> list of user-activated model IDs")
     fetched_models: Optional[Dict[str, List[str]]] = Field(default=None, description="Provider ID -> cached list of discovered model IDs")
+    model_labels: Optional[Dict[str, str]] = Field(default=None, description="Model ID -> human-readable display name")
     custom_base_url: Optional[str] = None
     custom_model_hint: Optional[str] = None
     ollama_base_url: Optional[str] = None
@@ -152,11 +153,12 @@ class ProviderTestRequest(BaseModel):
 
 
 class ProviderModelsRequest(BaseModel):
-    """Fetch live model catalog from a provider's API or local Ollama endpoint."""
+    """Fetch live model catalog from a provider's API, local Ollama, or local subscription CLI."""
 
     provider: str
     api_key: Optional[str] = None
     base_url: Optional[str] = None
+    binary_path: Optional[str] = None
 
 
 class SubscriptionTestRequest(BaseModel):

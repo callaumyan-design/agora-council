@@ -290,13 +290,15 @@ func (a *AppServer) handleProviderModels(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		Provider string `json:"provider"`
-		APIKey   string `json:"api_key"`
-		BaseURL  string `json:"base_url"`
+		Provider   string `json:"provider"`
+		APIKey     string `json:"api_key"`
+		BaseURL    string `json:"base_url"`
+		BinaryPath string `json:"binary_path"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	snap := a.Storage.EffectiveSettingsSnapshot()
 	effKey := firstNonEmpty(body.APIKey, snap.Keys[body.Provider])
+	effBin := firstNonEmpty(body.BinaryPath, snap.CLIPaths[body.Provider])
 	effURL := strings.TrimSpace(body.BaseURL)
 	if effURL == "" {
 		if body.Provider == "ollama" {
@@ -305,17 +307,25 @@ func (a *AppServer) handleProviderModels(w http.ResponseWriter, r *http.Request)
 			effURL = snap.CustomBaseURL
 		}
 	}
-	res := FetchProviderModels(r.Context(), body.Provider, effKey, effURL)
+	res := FetchProviderModels(r.Context(), body.Provider, effKey, effURL, effBin)
 	if ok, _ := res["ok"].(bool); ok {
 		if mods, ok := res["models"].([]DiscoveredModel); ok && len(mods) > 0 {
 			limit := min(len(mods), 400)
 			ids := make([]any, 0, limit)
+			labels := map[string]any{}
 			for i := 0; i < limit; i++ {
 				ids = append(ids, mods[i].ID)
+				if mods[i].Name != "" && mods[i].Name != mods[i].ID {
+					labels[mods[i].ID] = mods[i].Name
+				}
 			}
-			a.Storage.UpdateSettings(map[string]any{
+			upd := map[string]any{
 				"fetched_models": map[string]any{body.Provider: ids},
-			}, a.Bridge)
+			}
+			if len(labels) > 0 {
+				upd["model_labels"] = labels
+			}
+			a.Storage.UpdateSettings(upd, a.Bridge)
 		}
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -362,7 +372,7 @@ func (a *AppServer) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if effModel == "" {
-		disc := FetchProviderModels(r.Context(), body.Provider, effKey, effURL)
+		disc := FetchProviderModels(r.Context(), body.Provider, effKey, effURL, snap.CLIPaths[body.Provider])
 		if ok, _ := disc["ok"].(bool); ok {
 			if mods, ok := disc["models"].([]DiscoveredModel); ok && len(mods) > 0 {
 				for _, m := range mods {

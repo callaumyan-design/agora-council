@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from agora.bridge_hub import LocalBridgeHub, ManualRelayBroker
 from agora.engine import run_deliberation_stream
-from agora.local_cli import detect_local_subscription_clis, run_subscription_cli
+from agora.local_cli import detect_local_subscription_clis, discover_subscription_models, run_subscription_cli
 from agora.main import create_app
 from agora.mcp_server import MCP_TOOLS, _handle_tool_call
 from agora.models import DeliberationMode, DeliberationRequest, SeatConfig
@@ -286,5 +286,59 @@ def test_built_distribution_download_routes(tmp_path):
     r_intel = client.get("/api/download/agoracouncil-macos-intel")
     assert r_intel.status_code == 200
     assert r_intel.content[:4] == b"\xcf\xfa\xed\xfe"
+
+
+@pytest.mark.asyncio
+async def test_discover_local_subscription_models_codex_and_agy(tmp_path, monkeypatch):
+    # 1. Codex models_cache.json discovery
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir()
+    (codex_dir / "models_cache.json").write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide", "priority": 1},
+                    {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "priority": 2},
+                    {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list", "priority": 3},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    res_codex = await discover_subscription_models("chatgpt_sub")
+    assert res_codex["ok"] is True
+    assert res_codex["source"] == "codex_cache"
+    by_id = {m["id"]: m for m in res_codex["models"]}
+    assert by_id["gpt-6.2-sol"]["name"] == "GPT-6.2-Sol"
+    assert by_id["gpt-6.2-sol"]["is_chat"] is True
+    assert by_id["gpt-reserve"]["is_chat"] is False
+
+    # 2. Fake agy CLI `agy models` live discovery
+    bin_dir = tmp_path / "agy_bin"
+    bin_dir.mkdir()
+    py_body = (
+        "import sys\n"
+        "if 'models' in sys.argv:\n"
+        "    print('Fetching available models...')\n"
+        "    print('gemini-4-neon-high\\tGemini 4 Neon (High)')\n"
+        "    print('claude-opus-5-5-high\\tClaude Opus 5.5 (High)')\n"
+    )
+    if sys.platform == "win32":
+        py_f = bin_dir / "agy_impl.py"
+        py_f.write_text(py_body, encoding="utf-8")
+        agy_bin = bin_dir / "agy.cmd"
+        agy_bin.write_text(f'@echo off\r\n"{sys.executable}" "{py_f}" %*\r\n', encoding="utf-8")
+    else:
+        agy_bin = bin_dir / "agy"
+        agy_bin.write_text("#!/usr/bin/env python3\n" + py_body, encoding="utf-8")
+        agy_bin.chmod(0o755)
+
+    res_agy = await discover_subscription_models("antigravity_sub", custom_binary_path=str(agy_bin))
+    assert res_agy["ok"] is True
+    assert res_agy["source"] == "agy_cli"
+    agy_by_id = {m["id"]: m for m in res_agy["models"]}
+    assert agy_by_id["gemini-4-neon-high"]["name"] == "Gemini 4 Neon (High)"
+    assert agy_by_id["claude-opus-5-5-high"]["name"] == "Claude Opus 5.5 (High)"
 
 

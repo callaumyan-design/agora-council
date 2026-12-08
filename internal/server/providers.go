@@ -740,25 +740,239 @@ func ollamaTagsURL(baseURL string) string {
 	return clean + "/api/tags"
 }
 
-func FetchProviderModels(ctx context.Context, provider, apiKey, baseURL string) map[string]any {
+var modelIDTokenRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{2,}$`)
+var tomlModelRe = regexp.MustCompile(`(?m)^\s*model\s*=\s*"([^"]+)"`)
+
+// DiscoverSubscriptionModels probes local subscription CLIs / caches for real available models.
+func DiscoverSubscriptionModels(ctx context.Context, subID, customPath string) map[string]any {
+	_, ok := SubscriptionSpecs[subID]
+	if !ok {
+		return map[string]any{"ok": false, "models": []DiscoveredModel{}, "message": "未知本机订阅类型: " + subID, "source": "error"}
+	}
+
+	bin := FindSubscriptionBinary(subID, customPath)
+	models := []DiscoveredModel{}
+	seen := map[string]bool{}
+	addModel := func(id, name string, isChat bool) {
+		mid := strings.TrimSpace(id)
+		if mid == "" || seen[mid] {
+			return
+		}
+		seen[mid] = true
+		disp := strings.TrimSpace(name)
+		if disp == "" {
+			disp = mid
+		}
+		models = append(models, DiscoveredModel{ID: mid, Name: disp, IsChat: isChat})
+	}
+
+	switch subID {
+	case "antigravity_sub":
+		if bin == "" {
+			return map[string]any{
+				"ok":      false,
+				"models":  []DiscoveredModel{},
+				"message": "未在本机检出 agy / gemini CLI，请先安装或手动填写路径。",
+				"source":  "not_installed",
+			}
+		}
+		baseLower := strings.ToLower(filepath.Base(bin))
+		if strings.HasPrefix(baseLower, "agy") {
+			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" && (strings.HasSuffix(strings.ToLower(bin), ".cmd") || strings.HasSuffix(strings.ToLower(bin), ".bat")) {
+				cmd = exec.CommandContext(cctx, "cmd.exe", "/d", "/s", "/c", bin, "models")
+			} else {
+				cmd = exec.CommandContext(cctx, bin, "models")
+			}
+			hideSubprocessWindow(cmd)
+			cmd.Env = filteredSubscriptionEnv(subID)
+			var outBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			err := cmd.Run()
+			cancel()
+			if err == nil || outBuf.Len() > 0 {
+				rawOut := stripANSI(outBuf.String())
+				for _, rawLine := range strings.Split(rawOut, "\n") {
+					ln := strings.TrimSpace(rawLine)
+					low := strings.ToLower(ln)
+					if ln == "" || strings.HasPrefix(low, "fetching") || strings.HasPrefix(low, "usage") || strings.HasPrefix(low, "error") || strings.HasPrefix(low, "available") {
+						continue
+					}
+					var mid, disp string
+					if strings.Contains(ln, "\t") {
+						parts := strings.SplitN(ln, "\t", 2)
+						mid = strings.TrimSpace(parts[0])
+						disp = strings.TrimSpace(parts[1])
+					} else {
+						fields := strings.Fields(ln)
+						if len(fields) > 0 {
+							mid = fields[0]
+							if len(fields) > 1 {
+								disp = strings.Join(fields[1:], " ")
+							}
+						}
+					}
+					if modelIDTokenRe.MatchString(mid) {
+						addModel(mid, disp, isChatModel(mid))
+					}
+				}
+			} else {
+				addModel("default", "订阅默认模型 (自动)", true)
+				return map[string]any{
+					"ok":      false,
+					"models":  models,
+					"message": "执行 `agy models` 失败: " + err.Error(),
+					"source":  "agy_cli_error",
+				}
+			}
+		}
+		addModel("default", "订阅默认模型 (自动)", true)
+		realCnt := len(models) - 1
+		if realCnt > 0 {
+			return map[string]any{
+				"ok":      true,
+				"models":  models,
+				"message": fmt.Sprintf("已通过 `agy models` 实时获取 %d 个可用模型", realCnt),
+				"source":  "agy_cli",
+			}
+		}
+		return map[string]any{
+			"ok":      true,
+			"models":  models,
+			"message": "当前 CLI 未返回独立模型列表，已提供默认模型，也可手动输入模型 ID。",
+			"source":  "cli_default",
+		}
+
+	case "chatgpt_sub":
+		codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+		if codexHome == "" {
+			if h, err := os.UserHomeDir(); err == nil && h != "" {
+				codexHome = filepath.Join(h, ".codex")
+			}
+		}
+		if codexHome != "" {
+			cachePath := filepath.Join(codexHome, "models_cache.json")
+			if raw, err := os.ReadFile(cachePath); err == nil {
+				var cache struct {
+					Models []struct {
+						Slug        string `json:"slug"`
+						ID          string `json:"id"`
+						DisplayName string `json:"display_name"`
+						Name        string `json:"name"`
+						Visibility  string `json:"visibility"`
+						Priority    *int   `json:"priority"`
+					} `json:"models"`
+				}
+				if json.Unmarshal(raw, &cache) == nil {
+					type codexItem struct {
+						id, name string
+						isChat   bool
+						prio     int
+					}
+					var parsed []codexItem
+					for idx, m := range cache.Models {
+						slug := strings.TrimSpace(firstNonEmpty(m.Slug, m.ID))
+						if slug == "" {
+							continue
+						}
+						disp := strings.TrimSpace(firstNonEmpty(firstNonEmpty(m.DisplayName, m.Name), slug))
+						vis := strings.ToLower(strings.TrimSpace(m.Visibility))
+						isChat := vis != "hide" && isChatModel(slug)
+						prio := 1000 + idx
+						if m.Priority != nil {
+							prio = *m.Priority
+						}
+						parsed = append(parsed, codexItem{id: slug, name: disp, isChat: isChat, prio: prio})
+					}
+					sort.SliceStable(parsed, func(i, j int) bool {
+						if parsed[i].isChat != parsed[j].isChat {
+							return parsed[i].isChat
+						}
+						if parsed[i].prio != parsed[j].prio {
+							return parsed[i].prio < parsed[j].prio
+						}
+						return strings.ToLower(parsed[i].id) < strings.ToLower(parsed[j].id)
+					})
+					for _, it := range parsed {
+						addModel(it.id, it.name, it.isChat)
+					}
+				}
+			}
+
+			if rawCfg, err := os.ReadFile(filepath.Join(codexHome, "config.toml")); err == nil {
+				if m := tomlModelRe.FindStringSubmatch(string(rawCfg)); len(m) == 2 {
+					addModel(m[1], m[1], true)
+				}
+			}
+		}
+
+		addModel("default", "订阅默认模型 (自动)", true)
+		realCnt := len(models) - 1
+		if realCnt > 0 {
+			chatCnt := 0
+			for _, m := range models {
+				if m.IsChat && m.ID != "default" {
+					chatCnt++
+				}
+			}
+			return map[string]any{
+				"ok":      true,
+				"models":  models,
+				"message": fmt.Sprintf("已从本机 Codex 缓存拉取 %d 个模型（其中 %d 个主推模型）", realCnt, chatCnt),
+				"source":  "codex_cache",
+			}
+		}
+		if bin == "" {
+			return map[string]any{
+				"ok":      false,
+				"models":  []DiscoveredModel{},
+				"message": "未在本机检出 Codex CLI 或模型缓存，请先安装登录或手动指定路径。",
+				"source":  "not_installed",
+			}
+		}
+		return map[string]any{
+			"ok":      true,
+			"models":  models,
+			"message": "未找到 ~/.codex/models_cache.json（运行一次 `codex` 后会自动生成），已提供默认模型，也可手动输入模型 ID。",
+			"source":  "cli_default",
+		}
+
+	default:
+		// claude_sub
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			for _, cfgPath := range []string{filepath.Join(h, ".claude", "settings.json"), filepath.Join(h, ".claude.json")} {
+				if raw, err := os.ReadFile(cfgPath); err == nil {
+					var obj map[string]any
+					if json.Unmarshal(raw, &obj) == nil {
+						if mv := strings.TrimSpace(asString(obj["model"])); mv != "" {
+							addModel(mv, mv, true)
+						}
+					}
+				}
+			}
+		}
+		addModel("opus", "Claude Opus (订阅最新)", true)
+		addModel("sonnet", "Claude Sonnet (订阅最新)", true)
+		addModel("haiku", "Claude Haiku (订阅最新)", true)
+		addModel("default", "订阅默认模型 (自动)", true)
+		return map[string]any{
+			"ok":      true,
+			"models":  models,
+			"message": "已加载 Claude Code 订阅模型别名与本机配置，也可在下方手动输入任意模型 ID。",
+			"source":  "claude_cli",
+		}
+	}
+}
+
+func FetchProviderModels(ctx context.Context, provider, apiKey, baseURL, binaryPath string) map[string]any {
 	meta, ok := ProviderCatalog[provider]
 	if !ok {
 		meta = ProviderCatalog["custom"]
 	}
 
 	if meta.Protocol == "subscription_cli" {
-		models := []DiscoveredModel{{ID: "default", Name: "订阅默认模型 (自动)", IsChat: true}}
-		for _, h := range meta.RecommendedModels {
-			if h != "default" {
-				models = append(models, DiscoveredModel{ID: h, Name: h + " (CLI 指定)", IsChat: true})
-			}
-		}
-		return map[string]any{
-			"ok":      true,
-			"models":  models,
-			"message": "本机订阅默认使用账号当前最佳模型，也可手动添加 CLI 支持的模型 ID。",
-			"source":  "cli_default",
-		}
+		return DiscoverSubscriptionModels(ctx, provider, binaryPath)
 	}
 
 	if meta.Protocol == "manual_relay" {

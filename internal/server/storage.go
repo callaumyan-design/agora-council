@@ -19,6 +19,7 @@ type StoredSettings struct {
 	CLIPaths              map[string]string   `json:"cli_paths"`
 	EnabledModels         map[string][]string `json:"enabled_models"`
 	FetchedModels         map[string][]string `json:"fetched_models"`
+	ModelLabels           map[string]string   `json:"model_labels"`
 	CustomBaseURL         string              `json:"custom_base_url"`
 	CustomModelHint       string              `json:"custom_model_hint"`
 	OllamaBaseURL         string              `json:"ollama_base_url"`
@@ -82,6 +83,7 @@ func NewStorage(dataDir string) (*Storage, error) {
 			CLIPaths:              map[string]string{},
 			EnabledModels:         map[string][]string{},
 			FetchedModels:         map[string][]string{},
+			ModelLabels:           map[string]string{},
 			CustomBaseURL:         os.Getenv("CUSTOM_OPENAI_BASE_URL"),
 			CustomModelHint:       "",
 			OllamaBaseURL:         firstNonEmpty(os.Getenv("OLLAMA_BASE_URL"), "http://localhost:11434/v1"),
@@ -127,6 +129,9 @@ func (s *Storage) loadSettingsFromDisk() {
 	}
 	if loaded.FetchedModels == nil {
 		loaded.FetchedModels = map[string][]string{}
+	}
+	if loaded.ModelLabels == nil {
+		loaded.ModelLabels = map[string]string{}
 	}
 	if len(loaded.DefaultSeats) < 2 {
 		loaded.DefaultSeats = DefaultSeats()
@@ -187,6 +192,10 @@ func (s *Storage) EffectiveSettingsSnapshot() StoredSettings {
 		copy(dup, list)
 		fetchedModels[k] = dup
 	}
+	modelLabels := map[string]string{}
+	for k, v := range s.settings.ModelLabels {
+		modelLabels[k] = v
+	}
 	seats := make([]SeatConfig, len(s.settings.DefaultSeats))
 	copy(seats, s.settings.DefaultSeats)
 
@@ -195,6 +204,7 @@ func (s *Storage) EffectiveSettingsSnapshot() StoredSettings {
 	cp.CLIPaths = cliPaths
 	cp.EnabledModels = enabledModels
 	cp.FetchedModels = fetchedModels
+	cp.ModelLabels = modelLabels
 	cp.DefaultSeats = seats
 	return cp
 }
@@ -280,6 +290,7 @@ func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
 		"cli_paths":           snap.CLIPaths,
 		"enabled_models":      snap.EnabledModels,
 		"fetched_models":      snap.FetchedModels,
+		"model_labels":        snap.ModelLabels,
 		"custom_base_url":     snap.CustomBaseURL,
 		"custom_model_hint":   snap.CustomModelHint,
 		"ollama_base_url":     snap.OllamaBaseURL,
@@ -342,6 +353,15 @@ func (s *Storage) UpdateSettings(payload map[string]any, bridge *BridgeHub) map[
 	}
 	mergeModelListMap("enabled_models", s.settings.EnabledModels)
 	mergeModelListMap("fetched_models", s.settings.FetchedModels)
+	if lblMap, ok := payload["model_labels"].(map[string]any); ok {
+		for mid, rawVal := range lblMap {
+			k := strings.TrimSpace(mid)
+			v := strings.TrimSpace(asString(rawVal))
+			if k != "" && v != "" {
+				s.settings.ModelLabels[k] = v
+			}
+		}
+	}
 	if v, ok := payload["custom_base_url"].(string); ok {
 		s.settings.CustomBaseURL = strings.TrimSpace(v)
 	}

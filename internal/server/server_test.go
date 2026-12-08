@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -77,8 +79,8 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	var healthObj map[string]any
 	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
 	resHealth.Body.Close()
-	if healthObj["version"] != "2.3.0" {
-		t.Fatalf("expected version 2.3.0, got %v", healthObj["version"])
+	if healthObj["version"] != "2.3.1" {
+		t.Fatalf("expected version 2.3.1, got %v", healthObj["version"])
 	}
 	if _, ok := healthObj["desktop_app"]; !ok {
 		t.Fatalf("health response missing desktop_app field")
@@ -196,5 +198,29 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	customEn, _ := enMap["custom"].([]any)
 	if len(customEn) != 2 {
 		t.Fatalf("expected 2 enabled custom models, got %v", customEn)
+	}
+
+	// 6. Verify Codex local models_cache.json discovery
+	codexDir := t.TempDir()
+	_ = os.WriteFile(
+		filepath.Join(codexDir, "models_cache.json"),
+		[]byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1},{"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":2}]}`),
+		0o600,
+	)
+	t.Setenv("CODEX_HOME", codexDir)
+	codexBody, _ := json.Marshal(map[string]any{"provider": "chatgpt_sub"})
+	resCodex, err := http.Post(ts.URL+"/api/providers/models", "application/json", bytes.NewReader(codexBody))
+	if err != nil || resCodex.StatusCode != 200 {
+		t.Fatalf("POST /api/providers/models chatgpt_sub failed: %v", err)
+	}
+	var codexObj struct {
+		OK     bool                     `json:"ok"`
+		Source string                   `json:"source"`
+		Models []server.DiscoveredModel `json:"models"`
+	}
+	_ = json.NewDecoder(resCodex.Body).Decode(&codexObj)
+	resCodex.Body.Close()
+	if !codexObj.OK || codexObj.Source != "codex_cache" || len(codexObj.Models) < 2 {
+		t.Fatalf("expected codex_cache models, got %+v", codexObj)
 	}
 }

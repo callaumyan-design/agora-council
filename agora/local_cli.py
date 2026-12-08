@@ -149,6 +149,176 @@ async def detect_local_subscription_clis(custom_paths: Optional[Dict[str, str]] 
     return results
 
 
+_MODEL_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{2,}$")
+
+
+async def discover_subscription_models(sub_id: str, custom_binary_path: str = "") -> Dict[str, Any]:
+    """Discover real live models available via local subscription CLIs (agy models, Codex models_cache.json, Claude CLI)."""
+    spec = SUBSCRIPTION_SPECS.get(sub_id)
+    if not spec:
+        return {"ok": False, "models": [], "message": f"未知本机订阅类型: {sub_id}", "source": "error"}
+
+    bin_path = find_cli_binary(spec["candidates"], custom_binary_path)
+    models: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(mid: str, name: str = "", is_chat: bool = True) -> None:
+        m = (mid or "").strip()
+        if not m or m in seen:
+            return
+        seen.add(m)
+        models.append({"id": m, "name": (name or m).strip(), "is_chat": bool(is_chat)})
+
+    if sub_id == "antigravity_sub":
+        if not bin_path:
+            return {
+                "ok": False,
+                "models": [],
+                "message": "未在本机检出 agy / gemini CLI，请先安装或手动填写路径。",
+                "source": "not_installed",
+            }
+        bname = Path(bin_path).name.lower()
+        if bname.startswith("agy"):
+            try:
+                cmd = _wrap_windows_cmd([bin_path, "models"])
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=_build_clean_subscription_env(sub_id),
+                    **_subprocess_win_kwargs(),
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                raw_out = strip_ansi((stdout or b"").decode("utf-8", errors="replace"))
+                for line in raw_out.splitlines():
+                    ln = line.strip()
+                    if not ln or ln.lower().startswith(("fetching", "usage", "error", "available")):
+                        continue
+                    if "\t" in ln:
+                        parts = [p.strip() for p in ln.split("\t", 1)]
+                        mid, disp = parts[0], parts[1] if len(parts) > 1 else parts[0]
+                    else:
+                        toks = ln.split(None, 1)
+                        mid = toks[0]
+                        disp = toks[1].strip() if len(toks) > 1 else mid
+                    if _MODEL_ID_TOKEN_RE.match(mid):
+                        is_chat = "embedding" not in mid.lower()
+                        _add(mid, disp, is_chat=is_chat)
+            except Exception as exc:
+                _add("default", "订阅默认模型 (自动)", is_chat=True)
+                return {
+                    "ok": False,
+                    "models": models,
+                    "message": f"执行 `agy models` 失败：{exc}",
+                    "source": "agy_cli_error",
+                }
+        _add("default", "订阅默认模型 (自动)", is_chat=True)
+        real_cnt = max(0, len(models) - 1)
+        if real_cnt > 0:
+            return {
+                "ok": True,
+                "models": models,
+                "message": f"已通过 `agy models` 实时获取 {real_cnt} 个可用模型",
+                "source": "agy_cli",
+            }
+        return {
+            "ok": True,
+            "models": models,
+            "message": "当前 CLI 未返回独立模型列表，已提供默认模型，也可在下方手动输入模型 ID。",
+            "source": "cli_default",
+        }
+
+    if sub_id == "chatgpt_sub":
+        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+        cache_file = codex_home / "models_cache.json"
+        if cache_file.exists():
+            try:
+                data = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+                raw_list = data.get("models") if isinstance(data, dict) else []
+                parsed_entries = []
+                for idx, item in enumerate(raw_list or []):
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("slug") or item.get("id") or "").strip()
+                    if not slug:
+                        continue
+                    disp = str(item.get("display_name") or item.get("name") or slug).strip()
+                    vis = str(item.get("visibility") or "list").lower()
+                    prio = item.get("priority")
+                    prio_num = int(prio) if isinstance(prio, (int, float)) else (1000 + idx)
+                    is_chat = (vis != "hide") and ("embedding" not in slug.lower())
+                    parsed_entries.append((0 if is_chat else 1, prio_num, slug, disp, is_chat))
+                parsed_entries.sort(key=lambda t: (t[0], t[1], t[2].lower()))
+                for _, _, slug, disp, is_chat in parsed_entries:
+                    _add(slug, disp, is_chat=is_chat)
+            except Exception:
+                pass
+
+        # Also check config.toml for configured model = "..."
+        cfg_file = codex_home / "config.toml"
+        if cfg_file.exists():
+            try:
+                cfg_txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+                m_match = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', cfg_txt)
+                if m_match:
+                    _add(m_match.group(1), m_match.group(1), is_chat=True)
+            except Exception:
+                pass
+
+        _add("default", "订阅默认模型 (自动)", is_chat=True)
+        real_cnt = max(0, len(models) - 1)
+        if real_cnt > 0:
+            chat_cnt = sum(1 for m in models if m["is_chat"] and m["id"] != "default")
+            return {
+                "ok": True,
+                "models": models,
+                "message": f"已从本机 Codex 缓存拉取 {real_cnt} 个模型（其中 {chat_cnt} 个主推模型）",
+                "source": "codex_cache",
+            }
+        if not bin_path:
+            return {
+                "ok": False,
+                "models": [],
+                "message": "未在本机检出 Codex CLI 或模型缓存，请先安装登录或手动指定路径。",
+                "source": "not_installed",
+            }
+        return {
+            "ok": True,
+            "models": models,
+            "message": "未找到 ~/.codex/models_cache.json（运行一次 `codex` 后会自动生成），已提供默认模型，也可手动输入模型 ID。",
+            "source": "cli_default",
+        }
+
+    # claude_sub
+    claude_dir = Path.home() / ".claude"
+    for cfg_path in (claude_dir / "settings.json", Path.home() / ".claude.json"):
+        if cfg_path.exists():
+            try:
+                obj = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(obj, dict):
+                    m_val = str(obj.get("model") or "").strip()
+                    if m_val:
+                        _add(m_val, m_val, is_chat=True)
+            except Exception:
+                pass
+
+    for alias_id, alias_name in (
+        ("opus", "Claude Opus (订阅最新)"),
+        ("sonnet", "Claude Sonnet (订阅最新)"),
+        ("haiku", "Claude Haiku (订阅最新)"),
+        ("default", "订阅默认模型 (自动)"),
+    ):
+        _add(alias_id, alias_name, is_chat=True)
+
+    return {
+        "ok": True,
+        "models": models,
+        "message": "已加载 Claude Code 订阅模型别名与本机配置，也可在下方手动输入任意模型 ID。",
+        "source": "claude_cli",
+    }
+
+
 def _build_clean_subscription_env(sub_id: str, preserve_api_env: bool = False) -> Dict[str, str]:
     """Build subprocess environment ensuring subscription OAuth is preferred over stray API keys."""
     env = dict(os.environ)
