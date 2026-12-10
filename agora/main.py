@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import json
 import os
@@ -12,7 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,17 +22,28 @@ from . import __version__
 from .bridge_hub import LocalBridgeHub, ManualRelayBroker
 from .engine import run_deliberation_stream
 from .local_cli import detect_local_subscription_clis, run_subscription_cli
+from .mcp_server import (
+    MCP_TOOLS,
+    build_integration_schemas,
+    build_skill_markdown,
+    build_structured_verdict,
+    execute_external_deliberation,
+    handle_mcp_jsonrpc,
+)
 from .models import (
     BridgeChunkRequest,
     BridgeCompleteRequest,
     BridgeHeartbeatRequest,
     DeliberationRequest,
+    ExternalConsultRequest,
     FollowUpRequest,
+    MCPDiscoverRequest,
     ProviderKeyUpdate,
     ProviderModelsRequest,
     ProviderTestRequest,
     RelaySubmitRequest,
     SubscriptionTestRequest,
+    ToolTestRequest,
 )
 from .presets import (
     COGNITIVE_STANCES,
@@ -45,6 +57,13 @@ from .token_cost import (
     build_token_cost_usage_report,
     resolve_cost_window,
     summarize_connected_channels,
+)
+from .tools import (
+    BUILTIN_TOOL_SPECS,
+    DEPTH_HTTP_HEADER,
+    ToolRegistry,
+    discover_mcp_server_tools,
+    normalize_tools_config,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -232,7 +251,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
     # --- Local Subscription CLI, Bridge & MCP Endpoints ---
 
     @app.get("/api/subscription/status")
-    async def subscription_status() -> Dict[str, Any]:
+    async def subscription_status(request: Request) -> Dict[str, Any]:
         raw = storage.get_settings_raw()
         local_clis = await detect_local_subscription_clis(raw.get("cli_paths"))
         workers = bridge_hub.get_active_workers()
@@ -249,14 +268,13 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             info["bridged_hosts"] = bridged_by
 
         project_dir_str = str(ROOT_DIR)
-        mcp_antigravity = {
-            "mcpServers": {
-                "agora-council": {
-                    "command": "uv",
-                    "args": ["--directory", project_dir_str, "run", "agora-mcp"],
-                }
-            }
-        }
+        base_url = str(request.base_url).rstrip("/")
+        schemas = build_integration_schemas(
+            server_url=base_url,
+            command="uv",
+            args=["--directory", project_dir_str, "run", "agora-mcp"],
+            has_token=bool(raw.get("external_api_token")),
+        )
         return {
             "subscriptions": local_clis,
             "bridge": {
@@ -264,10 +282,10 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
                 "active_workers": workers,
             },
             "mcp_configs": {
-                "antigravity_and_claude": mcp_antigravity,
-                "antigravity_config_path": "~/.gemini/config/mcp_config.json",
-                "claude_cli_cmd": f"claude mcp add agora-council -- uv --directory {project_dir_str} run agora-mcp",
+                **schemas["mcp_configs"],
+                "claude_cli_cmd": schemas["mcp_configs"]["claude_cli_stdio"],
             },
+            "endpoints": schemas["endpoints"],
         }
 
     @app.post("/api/subscription/test")
@@ -586,6 +604,7 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             rebuttal_rounds=f_req.rebuttal_rounds,
             seats=prior.get("seats"),
             parent_session_id=session_id,
+            enable_tools=f_req.enable_tools,
         )
         gen = run_deliberation_stream(
             req=delib_req,
@@ -598,6 +617,218 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             _sse_wrap(gen),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    # --- Outbound Tool Runtime Management & Testing (/api/tools/*) ---
+
+    @app.get("/api/tools/catalog")
+    async def tools_catalog() -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        cfg = normalize_tools_config(raw.get("tools_config"))
+        reg = ToolRegistry(cfg, storage=storage)
+        await reg.load_mcp_tools(force_refresh=False)
+        return {
+            "builtin_specs": list(BUILTIN_TOOL_SPECS.values()),
+            "tools_config": cfg,
+            "armed_tools": reg.list_tools(),
+        }
+
+    @app.post("/api/tools/test")
+    async def test_single_tool(req: ToolTestRequest) -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        cfg = normalize_tools_config(raw.get("tools_config"))
+        reg = ToolRegistry(cfg, storage=storage)
+        await reg.load_mcp_tools(force_refresh=False)
+        # Allow testing built-in tools even if currently toggled off in settings
+        if req.tool_name in BUILTIN_TOOL_SPECS and req.tool_name not in reg.tools:
+            spec = BUILTIN_TOOL_SPECS[req.tool_name]
+            reg.tools[req.tool_name] = {
+                "name": req.tool_name,
+                "title": spec["title"],
+                "description": spec["description"],
+                "category": "builtin",
+                "parameters": spec["parameters"],
+            }
+        return await reg.execute(req.tool_name, req.arguments)
+
+    @app.post("/api/tools/mcp/discover")
+    async def discover_external_mcp(req: MCPDiscoverRequest) -> Dict[str, Any]:
+        norm = normalize_tools_config({"mcp_servers": [req.model_dump()]})
+        srv_cfg = norm["mcp_servers"][0]
+        return await discover_mcp_server_tools(srv_cfg)
+
+    # --- Inbound External AI Calling Interfaces: Streamable HTTP MCP (/mcp) & REST Agent API (/api/v1/*) ---
+
+    def _check_external_auth(request: Request) -> None:
+        raw = storage.get_settings_raw()
+        expected = (raw.get("external_api_token") or "").strip()
+        if not expected:
+            return
+        auth = (request.headers.get("authorization") or "").strip()
+        provided = ""
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        elif request.headers.get("x-api-key"):
+            provided = request.headers.get("x-api-key", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=401,
+                detail="缺少或无效的外部调用令牌（请提供 Authorization: Bearer <token>）",
+            )
+
+    def _read_incoming_depth(request: Request) -> int:
+        try:
+            return max(0, int(request.headers.get(DEPTH_HTTP_HEADER, "0").strip() or "0"))
+        except ValueError:
+            return 0
+
+    @app.get("/mcp")
+    async def mcp_http_info(request: Request) -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        base = str(request.base_url).rstrip("/")
+        return {
+            "name": "agora-council",
+            "version": __version__,
+            "transport": "streamable-http",
+            "protocolVersions": ["2025-03-26", "2024-11-05"],
+            "endpoint": f"{base}/mcp",
+            "requires_auth": bool(raw.get("external_api_token")),
+            "tools": [t["name"] for t in MCP_TOOLS],
+        }
+
+    @app.post("/mcp")
+    async def mcp_http_post(request: Request) -> Response:
+        _check_external_auth(request)
+        depth = _read_incoming_depth(request)
+        try:
+            body = await request.json()
+        except Exception:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            return Response(content=json.dumps(err), status_code=400, media_type="application/json")
+
+        proto_hdr = request.headers.get("mcp-protocol-version") or "2024-11-05"
+        resp_headers = {"MCP-Protocol-Version": proto_hdr}
+
+        if isinstance(body, list):
+            results = []
+            for item in body:
+                if isinstance(item, dict):
+                    r = await handle_mcp_jsonrpc(item, storage, bridge_hub=bridge_hub, incoming_http_depth=depth)
+                    if r is not None:
+                        results.append(r)
+            if not results:
+                return Response(status_code=202, headers=resp_headers)
+            return Response(
+                content=json.dumps(results, ensure_ascii=False),
+                media_type="application/json; charset=utf-8",
+                headers=resp_headers,
+            )
+
+        if not isinstance(body, dict):
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            return Response(content=json.dumps(err), status_code=400, media_type="application/json")
+
+        resp_obj = await handle_mcp_jsonrpc(body, storage, bridge_hub=bridge_hub, incoming_http_depth=depth)
+        if resp_obj is None:
+            return Response(status_code=202, headers=resp_headers)
+        return Response(
+            content=json.dumps(resp_obj, ensure_ascii=False),
+            media_type="application/json; charset=utf-8",
+            headers=resp_headers,
+        )
+
+    @app.post("/api/v1/consult")
+    async def external_consult(req: ExternalConsultRequest, request: Request) -> Dict[str, Any]:
+        _check_external_auth(request)
+        depth = _read_incoming_depth(request)
+        try:
+            sess = await execute_external_deliberation(
+                storage=storage,
+                question=req.question,
+                context=req.context,
+                mode=req.mode.value if req.mode else "fast_council",
+                rebuttal_rounds=req.rebuttal_rounds,
+                models=req.models,
+                explicit_seats=req.seats,
+                use_local_subscriptions=req.use_local_subscriptions,
+                auto_assign_roles=req.auto_assign_roles,
+                enable_tools=req.enable_tools,
+                allowed_tools=req.allowed_tools,
+                max_tool_steps=req.max_tool_steps,
+                bridge_hub=bridge_hub,
+                incoming_http_depth=depth,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return build_structured_verdict(sess, include_full_markdown=req.include_full_markdown)
+
+    @app.post("/api/v1/deliberate")
+    async def external_deliberate(req: ExternalConsultRequest, request: Request) -> Dict[str, Any]:
+        _check_external_auth(request)
+        depth = _read_incoming_depth(request)
+        eff_mode = req.mode.value if req.mode else "deep_debate"
+        try:
+            sess = await execute_external_deliberation(
+                storage=storage,
+                question=req.question,
+                context=req.context,
+                mode=eff_mode,
+                rebuttal_rounds=req.rebuttal_rounds,
+                models=req.models,
+                explicit_seats=req.seats,
+                use_local_subscriptions=req.use_local_subscriptions,
+                auto_assign_roles=req.auto_assign_roles,
+                enable_tools=req.enable_tools,
+                allowed_tools=req.allowed_tools,
+                max_tool_steps=req.max_tool_steps,
+                bridge_hub=bridge_hub,
+                incoming_http_depth=depth,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return build_structured_verdict(sess, include_full_markdown=True)
+
+    @app.post("/api/v1/sessions/{session_id}/followup")
+    async def external_followup(session_id: str, f_req: FollowUpRequest, request: Request) -> Dict[str, Any]:
+        _check_external_auth(request)
+        depth = _read_incoming_depth(request)
+        prior = storage.get_session(session_id)
+        if not prior:
+            raise HTTPException(status_code=404, detail="原决策会话不存在")
+        try:
+            sess = await execute_external_deliberation(
+                storage=storage,
+                question=f"【基于前序决策追加约束】{f_req.constraint}",
+                context=prior.get("context", ""),
+                mode=f_req.mode.value,
+                rebuttal_rounds=f_req.rebuttal_rounds,
+                parent_session_id=session_id,
+                enable_tools=f_req.enable_tools,
+                bridge_hub=bridge_hub,
+                incoming_http_depth=depth,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return build_structured_verdict(sess, include_full_markdown=False)
+
+    @app.get("/api/v1/tools/schema")
+    async def external_tools_schema(request: Request) -> Dict[str, Any]:
+        raw = storage.get_settings_raw()
+        base = str(request.base_url).rstrip("/")
+        return build_integration_schemas(
+            server_url=base,
+            command="uv",
+            args=["--directory", str(ROOT_DIR), "run", "agora-mcp"],
+            has_token=bool(raw.get("external_api_token")),
+        )
+
+    @app.get("/api/v1/integrations/skill.md")
+    async def download_agent_skill(request: Request) -> PlainTextResponse:
+        base = str(request.base_url).rstrip("/")
+        return PlainTextResponse(
+            content=build_skill_markdown(base),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="SKILL.md"'},
         )
 
     if STATIC_DIR.exists():

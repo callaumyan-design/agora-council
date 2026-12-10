@@ -1,6 +1,6 @@
 package server
 
-const Version = "2.6.1"
+const Version = "2.7.0"
 
 var Aliases = []string{"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"}
 
@@ -55,12 +55,16 @@ type DeliberationRequest struct {
 	ArbiterProvider string       `json:"arbiter_provider"`
 	ArbiterModel    string       `json:"arbiter_model"`
 	ParentSessionID string       `json:"parent_session_id"`
+	EnableTools     *bool        `json:"enable_tools,omitempty"`
+	AllowedTools    []string     `json:"allowed_tools,omitempty"`
+	MaxToolSteps    int          `json:"max_tool_steps,omitempty"`
 }
 
 type FollowUpRequest struct {
 	Constraint     string `json:"constraint"`
 	Mode           string `json:"mode"`
 	RebuttalRounds int    `json:"rebuttal_rounds"`
+	EnableTools    *bool  `json:"enable_tools,omitempty"`
 }
 
 type CriteriaScores struct {

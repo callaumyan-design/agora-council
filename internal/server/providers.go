@@ -228,7 +228,7 @@ func filteredSubscriptionEnv(subID string) []string {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "PATH="+buildEnrichedPathEnv(), "NO_COLOR=1", "TERM=dumb")
+	env = append(env, "PATH="+buildEnrichedPathEnv(), "NO_COLOR=1", "TERM=dumb", fmt.Sprintf("%s=%d", DepthEnvVar, CurrentCallDepth()+1))
 	return env
 }
 
@@ -248,6 +248,9 @@ func RunSubscriptionCLI(
 	}
 
 	guard := "请直接用纯文本或要求的 JSON 回答，不要调用任何本地工具、不要读写文件或执行命令。\n\n"
+	if strings.Contains(systemPrompt, "<tool_call>") {
+		guard = "请勿自行执行本地 Shell 命令、不要读写本地文件；如需核验信息，请严格按下方提示输出 <tool_call> 标签由枢机代为安全执行。\n\n"
+	}
 	fullPrompt := guard + userPrompt
 	if strings.TrimSpace(systemPrompt) != "" {
 		fullPrompt = guard + "【角色与要求】\n" + systemPrompt + "\n\n" + userPrompt
@@ -1235,6 +1238,7 @@ type LLMResult struct {
 	ReasoningTokens  int
 	ExactUsage       bool
 	Error            string
+	ToolTraces       []ToolTrace
 }
 
 // EstimateTextTokens estimates token counts with CJK-aware weights:

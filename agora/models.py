@@ -41,6 +41,9 @@ class DeliberationRequest(BaseModel):
     arbiter_provider: Optional[str] = Field(default=None)
     arbiter_model: Optional[str] = Field(default=None)
     parent_session_id: Optional[str] = Field(default=None, description="Optional previous session ID for follow-up constraint injection")
+    enable_tools: Optional[bool] = Field(default=None, description="Allow AI councilors to invoke built-in, HTTP, and MCP tools during deliberation")
+    allowed_tools: Optional[List[str]] = Field(default=None, description="Optional whitelist of tool names allowed in this session")
+    max_tool_steps: Optional[int] = Field(default=None, ge=1, le=6, description="Max tool-use rounds per seat turn")
 
 
 class FollowUpRequest(BaseModel):
@@ -49,6 +52,7 @@ class FollowUpRequest(BaseModel):
     constraint: str = Field(..., min_length=2, max_length=8000)
     mode: DeliberationMode = Field(default=DeliberationMode.FAST_COUNCIL)
     rebuttal_rounds: int = Field(default=1, ge=1, le=3)
+    enable_tools: Optional[bool] = Field(default=None)
 
 
 class CriteriaScores(BaseModel):
@@ -126,7 +130,7 @@ class FinalVoteRecord(BaseModel):
 
 
 class ProviderKeyUpdate(BaseModel):
-    """Update API credentials, subscription CLI paths, enabled models, and custom endpoints."""
+    """Update API credentials, subscription CLI paths, enabled models, tool config, and custom endpoints."""
 
     keys: Dict[str, str] = Field(default_factory=dict, description="Provider ID -> API key (empty string clears)")
     cli_paths: Optional[Dict[str, str]] = Field(default=None, description="Custom executable paths for chatgpt_sub, claude_sub, antigravity_sub")
@@ -141,6 +145,8 @@ class ProviderKeyUpdate(BaseModel):
     default_seats: Optional[List[SeatConfig]] = None
     arbiter_provider: Optional[str] = None
     arbiter_model: Optional[str] = None
+    tools_config: Optional[Dict[str, Any]] = None
+    external_api_token: Optional[str] = None
 
 
 class ProviderTestRequest(BaseModel):
@@ -191,3 +197,44 @@ class BridgeCompleteRequest(BaseModel):
     task_id: str
     content: str = ""
     error: Optional[str] = None
+
+
+class ExternalConsultRequest(BaseModel):
+    """Synchronous request schema for external AI agents / OpenAI tools / REST callers."""
+
+    question: str = Field(..., min_length=2, max_length=12000)
+    context: str = Field(default="", max_length=20000)
+    mode: DeliberationMode = Field(default=DeliberationMode.FAST_COUNCIL)
+    rebuttal_rounds: int = Field(default=1, ge=1, le=3)
+    models: Optional[List[str]] = Field(
+        default=None,
+        description="Optional list like ['openai:gpt-4o', 'anthropic:claude-sonnet-4'] or ['chatgpt_sub:default']",
+    )
+    seats: Optional[List[SeatConfig]] = Field(default=None)
+    use_local_subscriptions: Optional[bool] = Field(default=None)
+    auto_assign_roles: bool = Field(default=True)
+    enable_tools: Optional[bool] = Field(default=None)
+    allowed_tools: Optional[List[str]] = Field(default=None)
+    max_tool_steps: Optional[int] = Field(default=None, ge=1, le=6)
+    include_full_markdown: bool = Field(default=False)
+
+
+class ToolTestRequest(BaseModel):
+    """Test a single built-in, HTTP, or MCP tool from Settings UI."""
+
+    tool_name: str
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+
+
+class MCPDiscoverRequest(BaseModel):
+    """Test & discover tools exported by an external stdio or HTTP MCP server."""
+
+    id: str = "mcp_test"
+    name: str = "MCP Server"
+    transport: Literal["stdio", "http"] = "stdio"
+    command: str = ""
+    args: Any = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    headers: Dict[str, str] = Field(default_factory=dict)
+    timeout_sec: int = 20

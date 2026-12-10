@@ -209,7 +209,7 @@ async def test_mcp_tools_and_portable_zip_endpoint(tmp_path):
     """Verify MCP server tools and 1-click portable .zip download route."""
     storage = AgoraStorage(db_path=tmp_path / "mcp.db")
     storage.update_settings({"force_demo_mode": True})
-    assert len(MCP_TOOLS) == 4
+    assert len(MCP_TOOLS) == 7
 
     status_txt = await _handle_tool_call("agora_status", {}, storage)
     status_obj = json.loads(status_txt)

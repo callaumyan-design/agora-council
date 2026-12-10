@@ -102,6 +102,48 @@ export async function fetchTokenCostReport(queryStr, force = false) {
   return res.json();
 }
 
+export async function fetchToolsCatalog() {
+  const res = await fetch("/api/tools/catalog", { cache: "no-store" });
+  if (!res.ok) throw new Error("无法加载工具目录");
+  return res.json();
+}
+
+export async function testSingleTool(payload) {
+  const res = await fetch("/api/tools/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function discoverMCPServer(payload) {
+  const res = await fetch("/api/tools/mcp/discover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function fetchExternalToolsSchema() {
+  const res = await fetch("/api/v1/tools/schema", { cache: "no-store" });
+  if (!res.ok) throw new Error("无法读取外部接入配置");
+  return res.json();
+}
+
+export async function pingMCPHttpEndpoint(token = "") {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch("/mcp", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok && !data.error, status: res.status, data };
+}
+
 /**
  * Stream POST SSE events from `/api/deliberate/stream` or `/api/sessions/:id/followup/stream`.
  */

@@ -136,6 +136,8 @@ class AgoraStorage:
 
     def get_settings_raw(self) -> Dict[str, Any]:
         """Internal full settings dictionary."""
+        from .tools import normalize_tools_config
+
         return {
             "keys": self.get_raw_keys(),
             "cli_paths": self._get_kv("cli_paths", {}) or {},
@@ -156,6 +158,10 @@ class AgoraStorage:
             "default_seats": self._get_kv("default_seats", get_default_seats()),
             "arbiter_provider": self._get_kv("arbiter_provider", "auto"),
             "arbiter_model": self._get_kv("arbiter_model", "auto"),
+            "tools_config": normalize_tools_config(self._get_kv("tools_config", None)),
+            "external_api_token": str(
+                self._get_kv("external_api_token", os.environ.get("AGORA_EXTERNAL_API_TOKEN", "")) or ""
+            ).strip(),
         }
 
     def get_public_settings(self, bridge_hub: Any = None) -> Dict[str, Any]:
@@ -230,9 +236,14 @@ class AgoraStorage:
             "default_seats": raw["default_seats"],
             "arbiter_provider": raw["arbiter_provider"],
             "arbiter_model": raw["arbiter_model"],
+            "tools_config": raw["tools_config"],
+            "has_external_api_token": bool(raw.get("external_api_token")),
+            "external_api_token_masked": mask_secret(raw.get("external_api_token", "")),
         }
 
     def update_settings(self, update: Dict[str, Any], bridge_hub: Any = None) -> Dict[str, Any]:
+        from .tools import normalize_tools_config
+
         stored_keys: Dict[str, str] = self._get_kv("provider_keys", {}) or {}
         disconnected: set[str] = set(self._get_kv("disconnected_providers", []) or [])
 
@@ -287,6 +298,12 @@ class AgoraStorage:
                     cur_labels[k] = v
             self._set_kv("model_labels", cur_labels)
 
+        if "tools_config" in update and isinstance(update["tools_config"], dict):
+            self._set_kv("tools_config", normalize_tools_config(update["tools_config"]))
+
+        if "external_api_token" in update and update["external_api_token"] is not None:
+            self._set_kv("external_api_token", str(update["external_api_token"]).strip())
+
         for field in (
             "custom_base_url",
             "custom_model_hint",
@@ -334,6 +351,7 @@ class AgoraStorage:
             "final_votes": [],
             "final_scoreboard": None,
             "synthesis": None,
+            "tool_calls": [],
             "metrics": {
                 "total_tokens": 0,
                 "input_tokens": 0,
@@ -590,5 +608,19 @@ def export_session_markdown(session: Dict[str, Any]) -> str:
                         "",
                     ]
                 )
+
+    tool_calls = session.get("tool_calls") or []
+    if tool_calls:
+        lines.extend(["", "---", "", "## 七、工具查证与外部证据记录", ""])
+        for idx, tc in enumerate(tool_calls, 1):
+            status_tag = "成功" if tc.get("ok", True) else "失败"
+            args_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+            out_preview = str(tc.get("output") or "").strip().replace("\n", " ")[:400]
+            lines.append(
+                f"{idx}. **{tc.get('seat_name', '')}**（{tc.get('phase', '')}）调用 `{tc.get('tool_name', '')}`"
+                f" — `{status_tag}` · `{tc.get('latency_ms', 0)}ms`\n"
+                f"   - 参数：`{args_str}`\n"
+                f"   - 返回：{out_preview}"
+            )
 
     return "\n".join(lines).strip() + "\n"

@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +67,16 @@ func NewAppServerWithOptions(storage *Storage, staticRoot fs.FS, bridgeScript st
 	mux.HandleFunc("/api/relay/", srv.handleRelaySubmit)
 	mux.HandleFunc("/api/sessions", srv.handleSessionsList)
 	mux.HandleFunc("/api/sessions/", srv.handleSessionDetailOrAction)
+	// Bidirectional Tool Runtime & Inbound MCP / External Agent API
+	mux.HandleFunc("/api/tools/catalog", srv.handleToolsCatalog)
+	mux.HandleFunc("/api/tools/test", srv.handleToolsTest)
+	mux.HandleFunc("/api/tools/mcp/discover", srv.handleToolsMCPDiscover)
+	mux.HandleFunc("/mcp", srv.handleMCPHTTP)
+	mux.HandleFunc("/api/v1/consult", srv.handleExternalConsult)
+	mux.HandleFunc("/api/v1/deliberate", srv.handleExternalDeliberate)
+	mux.HandleFunc("/api/v1/sessions/", srv.handleExternalSessionFollowup)
+	mux.HandleFunc("/api/v1/tools/schema", srv.handleExternalToolsSchema)
+	mux.HandleFunc("/api/v1/integrations/skill.md", srv.handleDownloadSkillMD)
 	mux.HandleFunc("/api/download/AgoraCouncil.exe", func(w http.ResponseWriter, r *http.Request) {
 		if runtime.GOOS != "windows" {
 			http.NotFound(w, r)
@@ -123,7 +135,7 @@ func withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bridge-Token")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Bridge-Token, MCP-Protocol-Version, Mcp-Session-Id, X-Agora-Call-Depth")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -229,24 +241,15 @@ func (a *AppServer) handleSubscriptionStatus(w http.ResponseWriter, r *http.Requ
 	if exePath == "" {
 		exePath = "C:\\path\\to\\AgoraCouncil.exe"
 	}
-	mcpCfg := map[string]any{
-		"mcpServers": map[string]any{
-			"agora-council": map[string]any{
-				"command": exePath,
-				"args":    []string{"--mcp"},
-			},
-		},
-	}
+	schemas := BuildIntegrationSchemas(requestBaseURL(r), exePath, strings.TrimSpace(snap.ExternalAPIToken) != "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subscriptions": subs,
 		"bridge": map[string]any{
 			"pairing_token":  a.Bridge.Token(),
 			"active_workers": workers,
 		},
-		"mcp_configs": map[string]any{
-			"antigravity_and_claude":  mcpCfg,
-			"antigravity_config_path": "~/.gemini/config/mcp_config.json",
-		},
+		"mcp_configs": schemas["mcp_configs"],
+		"endpoints":   schemas["endpoints"],
 	})
 }
 
@@ -588,6 +591,7 @@ func (a *AppServer) handleSessionDetailOrAction(w http.ResponseWriter, r *http.R
 			RebuttalRounds:  maxInt(1, freq.RebuttalRounds),
 			Seats:           seats,
 			ParentSessionID: sid,
+			EnableTools:     freq.EnableTools,
 		}
 		a.streamSSE(w, r, dReq, prior)
 		return
@@ -638,4 +642,308 @@ func (a *AppServer) handleSessionDetailOrAction(w http.ResponseWriter, r *http.R
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Tool Runtime & Inbound MCP / External Agent Handlers
+// ---------------------------------------------------------------------------
+
+func requestBaseURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		host = "127.0.0.1:8000"
+	}
+	return scheme + "://" + host
+}
+
+func (a *AppServer) checkExternalAuth(w http.ResponseWriter, r *http.Request) bool {
+	snap := a.Storage.EffectiveSettingsSnapshot()
+	expected := strings.TrimSpace(snap.ExternalAPIToken)
+	if expected == "" {
+		return true
+	}
+	provided := ""
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		provided = strings.TrimSpace(auth[7:])
+	} else if ak := strings.TrimSpace(r.Header.Get("X-Api-Key")); ak != "" {
+		provided = ak
+	}
+	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"detail": "缺少或无效的外部调用令牌（请提供 Authorization: Bearer <token>）",
+		})
+		return false
+	}
+	return true
+}
+
+func readIncomingDepth(r *http.Request) int {
+	v := strings.TrimSpace(r.Header.Get(DepthHTTPHeader))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func (a *AppServer) handleToolsCatalog(w http.ResponseWriter, r *http.Request) {
+	snap := a.Storage.EffectiveSettingsSnapshot()
+	reg := NewToolRegistry(snap.ToolsConfig, a.Storage)
+	reg.LoadMCPTools(r.Context(), false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"builtin_specs": BuiltinToolSpecs(),
+		"tools_config":  snap.ToolsConfig,
+		"armed_tools":   reg.List(),
+	})
+}
+
+func (a *AppServer) handleToolsTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		ToolName  string         `json:"tool_name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	snap := a.Storage.EffectiveSettingsSnapshot()
+	reg := NewToolRegistry(snap.ToolsConfig, a.Storage)
+	reg.LoadMCPTools(r.Context(), false)
+	for _, sp := range BuiltinToolSpecs() {
+		if sp.Name == body.ToolName {
+			if _, ok := reg.Specs[sp.Name]; !ok {
+				reg.addSpec(sp)
+			}
+		}
+	}
+	tr := reg.Execute(r.Context(), body.ToolName, body.Arguments)
+	writeJSON(w, http.StatusOK, tr)
+}
+
+func (a *AppServer) handleToolsMCPDiscover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var raw map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	// Normalize args if passed as string or []string
+	var args []string
+	switch v := raw["args"].(type) {
+	case string:
+		args = strings.Fields(v)
+	case []any:
+		for _, it := range v {
+			if s := strings.TrimSpace(asString(it)); s != "" {
+				args = append(args, s)
+			}
+		}
+	}
+	envMap := map[string]string{}
+	if em, ok := raw["env"].(map[string]any); ok {
+		for k, v := range em {
+			envMap[k] = asString(v)
+		}
+	}
+	hdrMap := map[string]string{}
+	if hm, ok := raw["headers"].(map[string]any); ok {
+		for k, v := range hm {
+			hdrMap[k] = asString(v)
+		}
+	}
+	timeoutSec := 20
+	if f, ok := raw["timeout_sec"].(float64); ok && f >= 5 {
+		timeoutSec = int(f)
+	}
+	srv := MCPServerConfig{
+		ID:         firstNonEmpty(asString(raw["id"]), "mcp_test"),
+		Name:       firstNonEmpty(asString(raw["name"]), "MCP Server"),
+		Transport:  firstNonEmpty(asString(raw["transport"]), "stdio"),
+		Command:    asString(raw["command"]),
+		Args:       args,
+		Env:        envMap,
+		URL:        asString(raw["url"]),
+		Headers:    hdrMap,
+		TimeoutSec: timeoutSec,
+	}
+	writeJSON(w, http.StatusOK, DiscoverMCPServerTools(r.Context(), srv))
+}
+
+func (a *AppServer) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		snap := a.Storage.EffectiveSettingsSnapshot()
+		var names []string
+		for _, t := range MCPToolSchemas() {
+			names = append(names, asString(t["name"]))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":             "agora-council",
+			"version":          Version,
+			"transport":        "streamable-http",
+			"protocolVersions": []string{"2025-03-26", "2024-11-05"},
+			"endpoint":         requestBaseURL(r) + "/mcp",
+			"requires_auth":    strings.TrimSpace(snap.ExternalAPIToken) != "",
+			"tools":            names,
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.checkExternalAuth(w, r) {
+		return
+	}
+	depth := readIncomingDepth(r)
+	protoHdr := firstNonEmpty(r.Header.Get("MCP-Protocol-Version"), "2024-11-05")
+	w.Header().Set("MCP-Protocol-Version", protoHdr)
+
+	var body any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "Parse error"},
+		})
+		return
+	}
+	if arr, ok := body.([]any); ok {
+		var resList []map[string]any
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				if resp := HandleMCPJSONRPC(r.Context(), m, a.Storage, a.Bridge, depth); resp != nil {
+					resList = append(resList, resp)
+				}
+			}
+		}
+		if len(resList) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		writeJSON(w, http.StatusOK, resList)
+		return
+	}
+	m, ok := body.(map[string]any)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "Invalid Request"},
+		})
+		return
+	}
+	resp := HandleMCPJSONRPC(r.Context(), m, a.Storage, a.Bridge, depth)
+	if resp == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *AppServer) handleExternalConsult(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.checkExternalAuth(w, r) {
+		return
+	}
+	var p ExternalConsultParams
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.Question) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "无效请求：question 不能为空"})
+		return
+	}
+	if p.Mode == "" {
+		p.Mode = "fast_council"
+	}
+	sess, err := ExecuteExternalDeliberation(r.Context(), p, a.Storage, a.Bridge, readIncomingDepth(r))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, BuildStructuredVerdict(sess, p.IncludeFullMarkdown))
+}
+
+func (a *AppServer) handleExternalDeliberate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.checkExternalAuth(w, r) {
+		return
+	}
+	var p ExternalConsultParams
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || strings.TrimSpace(p.Question) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "无效请求：question 不能为空"})
+		return
+	}
+	if p.Mode == "" {
+		p.Mode = "deep_debate"
+	}
+	sess, err := ExecuteExternalDeliberation(r.Context(), p, a.Storage, a.Bridge, readIncomingDepth(r))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, BuildStructuredVerdict(sess, true))
+}
+
+func (a *AppServer) handleExternalSessionFollowup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.checkExternalAuth(w, r) {
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/")
+	if !strings.HasSuffix(rest, "/followup") {
+		http.NotFound(w, r)
+		return
+	}
+	sid := strings.TrimSuffix(rest, "/followup")
+	if a.Storage.GetSession(sid) == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "原决策会话不存在"})
+		return
+	}
+	var freq FollowUpRequest
+	if err := json.NewDecoder(r.Body).Decode(&freq); err != nil || strings.TrimSpace(freq.Constraint) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "constraint 不能为空"})
+		return
+	}
+	sess, err := ExecuteExternalDeliberation(r.Context(), ExternalConsultParams{
+		Question:        "【基于前序决策追加约束】" + freq.Constraint,
+		Mode:            firstNonEmpty(freq.Mode, "fast_council"),
+		RebuttalRounds:  maxInt(1, freq.RebuttalRounds),
+		ParentSessionID: sid,
+		EnableTools:     freq.EnableTools,
+	}, a.Storage, a.Bridge, readIncomingDepth(r))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, BuildStructuredVerdict(sess, false))
+}
+
+func (a *AppServer) handleExternalToolsSchema(w http.ResponseWriter, r *http.Request) {
+	snap := a.Storage.EffectiveSettingsSnapshot()
+	exePath, _ := os.Executable()
+	writeJSON(w, http.StatusOK, BuildIntegrationSchemas(requestBaseURL(r), exePath, strings.TrimSpace(snap.ExternalAPIToken) != ""))
+}
+
+func (a *AppServer) handleDownloadSkillMD(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="SKILL.md"`)
+	_, _ = w.Write([]byte(BuildSkillMarkdown(requestBaseURL(r))))
 }

@@ -29,7 +29,13 @@ from .models import (
     SeatConfig,
 )
 from .presets import COGNITIVE_STANCES, PROVIDER_CATALOG, get_default_seats
-from .providers import LLMCallResult, estimate_text_tokens, resolve_effective_endpoint, stream_llm_completion
+from .providers import (
+    LLMCallResult,
+    complete_llm_with_tools,
+    estimate_text_tokens,
+    resolve_effective_endpoint,
+    stream_llm_completion,
+)
 from .scoring import (
     assign_blind_aliases,
     compute_consensus_scoreboard,
@@ -39,6 +45,7 @@ from .scoring import (
     strip_reasoning_blocks,
 )
 from .storage import AgoraStorage
+from .tools import ToolRegistry
 from .token_cost import (
     TokenCostService,
     classify_billing_mode,
@@ -387,14 +394,77 @@ async def _execute_model_turn(
     stagger_idx: int = 0,
     bridge_hub: Optional[LocalBridgeHub] = None,
     relay_broker: Optional[ManualRelayBroker] = None,
+    tool_registry: Optional[ToolRegistry] = None,
+    max_tool_steps: int = 3,
+    phase_key: str = "",
+    question_hint: str = "",
 ) -> LLMCallResult:
-    """Unified dispatcher for Demo, Manual Clipboard Relay, Local Subscription CLI, Bridge, and HTTP APIs."""
+    """Unified dispatcher for Demo, Manual Clipboard Relay, Local Subscription CLI, Bridge, and HTTP APIs (with optional tools)."""
     ep_prov, ep_model, ep_url, ep_key, _ = ep
 
-    # 1. Explicit offline Sandbox Demo
+    async def _forward_tool_ev(ev: Dict[str, Any]) -> None:
+        kind = ev.get("kind", "tool_call")
+        pkt = {
+            "type": kind,
+            "phase": phase_key or phase_label,
+            "seat_id": seat_id,
+            "seat_name": seat_name,
+            "call_id": ev.get("call_id", ""),
+            "tool_name": ev.get("tool_name", ""),
+            "arguments": ev.get("arguments") or {},
+        }
+        if kind == "tool_result":
+            pkt["ok"] = bool(ev.get("ok"))
+            pkt["output"] = str(ev.get("output") or "")
+            pkt["latency_ms"] = int(ev.get("latency_ms") or 0)
+        await event_queue.put(pkt)
+
+    # 1. Explicit offline Sandbox Demo (executes real zero-network local tools when tools are armed!)
     if ep_prov == "demo":
         t0 = time.perf_counter()
-        demo_text = demo_fn()
+        demo_traces: List[Dict[str, Any]] = []
+        evidence_note = ""
+        if tool_registry is not None and phase_key == "propose" and stagger_idx < 2:
+            avail = set(tool_registry.tools.keys())
+            picked_tool: Optional[Tuple[str, Dict[str, Any]]] = None
+            if stagger_idx == 0 and "calculate" in avail:
+                import re as _re
+
+                nums = _re.findall(r"\d+(?:\.\d+)?", question_hint or "")
+                if len(nums) >= 2:
+                    picked_tool = ("calculate", {"expression": f"{nums[0]} * {nums[1]}"})
+                elif "current_time" in avail:
+                    picked_tool = ("current_time", {"utc_offset_hours": 8})
+                else:
+                    picked_tool = ("calculate", {"expression": "compound(100, 0.08, 3)"})
+            elif stagger_idx == 0 and "current_time" in avail:
+                picked_tool = ("current_time", {"utc_offset_hours": 8})
+            elif stagger_idx == 1 and "query_past_decisions" in avail:
+                picked_tool = ("query_past_decisions", {"query": (question_hint or "")[:12], "limit": 3})
+
+            if picked_tool:
+                t_name, t_args = picked_tool
+                call_id = f"demo_{seat_id}_0"
+                await _forward_tool_ev({"kind": "tool_call", "call_id": call_id, "tool_name": t_name, "arguments": t_args})
+                exec_res = await tool_registry.execute(t_name, t_args)
+                rec = {
+                    "call_id": call_id,
+                    "phase": phase_key,
+                    "seat_id": seat_id,
+                    "seat_name": seat_name,
+                    "tool_name": t_name,
+                    "arguments": t_args,
+                    "ok": bool(exec_res.get("ok")),
+                    "output": str(exec_res.get("output") or ""),
+                    "latency_ms": int(exec_res.get("latency_ms") or 0),
+                }
+                demo_traces.append(rec)
+                await _forward_tool_ev({"kind": "tool_result", **rec})
+                first_line = rec["output"].splitlines()[0] if rec["output"] else ""
+                if first_line:
+                    evidence_note = f"> **工具核验（`{t_name}`）**：{first_line}\n\n"
+
+        demo_text = evidence_note + demo_fn()
         await asyncio.sleep(0.06 * stagger_idx)
         if on_chunk:
             await _simulate_streaming_chunks(demo_text, on_chunk)
@@ -404,6 +474,7 @@ async def _execute_model_turn(
             model=ep_model,
             latency_ms=int((time.perf_counter() - t0) * 1000),
             tokens=max(1, len(demo_text) // 2),
+            tool_traces=demo_traces,
         )
 
     # 2. Interactive Desktop / Web Subscription Relay
@@ -442,6 +513,31 @@ async def _execute_model_turn(
         )
 
     # 3. LIVE model execution — NEVER substitute fake demo simulator prose on failure!
+    if tool_registry is not None and tool_registry.list_tools():
+        res, raw_traces = await complete_llm_with_tools(
+            provider=ep_prov,
+            model=ep_model,
+            base_url=ep_url,
+            api_key=ep_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tool_registry=tool_registry,
+            max_tool_steps=max_tool_steps,
+            on_chunk=on_chunk,
+            on_tool_event=_forward_tool_ev,
+            bridge_hub=bridge_hub,
+        )
+        enriched_traces = [
+            {**tr, "phase": phase_key or phase_label, "seat_id": seat_id, "seat_name": seat_name}
+            for tr in raw_traces
+        ]
+        res.tool_traces = enriched_traces
+        if not res.error and not res.content.strip():
+            res.error = "模型返回为空，未生成有效内容"
+        return res
+
     res = await stream_llm_completion(
         provider=ep_prov,
         model=ep_model,
@@ -590,6 +686,33 @@ async def run_deliberation_stream(
             "exact": bool(res.exact_usage),
         }
 
+    tools_cfg = raw_settings.get("tools_config") or {}
+    tools_enabled = bool(req.enable_tools) if req.enable_tools is not None else False
+    max_tool_steps = int(req.max_tool_steps or tools_cfg.get("max_steps") or 3)
+    tool_registry: Optional[ToolRegistry] = None
+    available_tool_names: List[str] = []
+    if tools_enabled and tools_cfg.get("enabled", True):
+        reg = ToolRegistry(tools_cfg, storage=storage)
+        await reg.load_mcp_tools()
+        if req.allowed_tools:
+            reg.filter_allowed(req.allowed_tools)
+        if reg.list_tools():
+            tool_registry = reg
+            available_tool_names = [t["name"] for t in reg.list_tools()]
+
+    session_tool_calls: List[Dict[str, Any]] = []
+
+    def _verified_evidence_block() -> str:
+        ok_calls = [tc for tc in session_tool_calls if tc.get("ok") and (tc.get("output") or "").strip()]
+        if not ok_calls:
+            return ""
+        lines = []
+        for idx, tc in enumerate(ok_calls[:12], 1):
+            args_s = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+            out_s = str(tc.get("output") or "").strip().replace("\n", " ")[:320]
+            lines.append(f"{idx}. [{tc.get('seat_name', '')}] `{tc.get('tool_name', '')}({args_s})` → {out_s}")
+        return "\n".join(lines)
+
     yield {
         "type": "session_init",
         "session_id": session_id,
@@ -599,6 +722,8 @@ async def run_deliberation_stream(
         "phases": phases_plan,
         "seats": seats,
         "roles_auto_assigned": roles_auto_assigned,
+        "tools_enabled": tool_registry is not None,
+        "available_tools": available_tool_names,
     }
 
     if (
@@ -642,7 +767,11 @@ async def run_deliberation_stream(
         "type": "phase_start",
         "phase": "propose",
         "title": "阶段一 · 独立发表观点",
-        "subtitle": "各位 AI 互不可见、独立作答，避免互相跟风。",
+        "subtitle": (
+            f"各位 AI 互不可见、独立作答（已装备 {len(available_tool_names)} 项查证工具，可自主检索与验算）。"
+            if tool_registry is not None
+            else "各位 AI 互不可见、独立作答，避免互相跟风。"
+        ),
     }
 
     q_phase1: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
@@ -677,6 +806,10 @@ async def run_deliberation_stream(
             stagger_idx=idx,
             bridge_hub=bridge_hub,
             relay_broker=relay_broker,
+            tool_registry=tool_registry,
+            max_tool_steps=max_tool_steps,
+            phase_key="propose",
+            question_hint=f"{req.question} {effective_context}",
         )
         failed = bool(res.error) or not res.content.strip()
         cleaned, extracted_think = strip_reasoning_blocks(res.content)
@@ -692,6 +825,7 @@ async def run_deliberation_stream(
             "latency_ms": res.latency_ms,
             "tokens": res.tokens,
             "routed_note": seat["routed_note"],
+            "tool_calls": res.tool_traces,
             "failed": failed,
             "error": res.error or "",
         }
@@ -717,12 +851,15 @@ async def run_deliberation_stream(
         if ev["type"] == "proposal_ready":
             prop = ev["proposal"]
             proposals_map[prop["seat_id"]] = prop
+            if prop.get("tool_calls"):
+                session_tool_calls.extend(prop["tool_calls"])
             total_tokens += prop.get("tokens", 0)
             total_calls += 1
         yield ev
     await closer_p1
 
     session["proposals"] = [proposals_map[s["seat_id"]] for s in seats if s["seat_id"] in proposals_map]
+    session["tool_calls"] = list(session_tool_calls)
     _sync_usage_into_session()
     storage.save_session_payload(session)
 
@@ -987,6 +1124,10 @@ async def run_deliberation_stream(
                     stagger_idx=idx,
                     bridge_hub=bridge_hub,
                     relay_broker=relay_broker,
+                    tool_registry=tool_registry,
+                    max_tool_steps=min(2, max_tool_steps),
+                    phase_key=f"rebuttal_{round_idx}",
+                    question_hint=req.question,
                 )
                 failed = bool(res.error) or not res.content.strip()
                 if failed:
@@ -1004,6 +1145,7 @@ async def run_deliberation_stream(
                         "confidence": 0,
                         "latency_ms": res.latency_ms,
                         "tokens": res.tokens,
+                        "tool_calls": res.tool_traces,
                         "failed": True,
                         "error": res.error or "",
                     }
@@ -1023,6 +1165,7 @@ async def run_deliberation_stream(
                         "confidence": parsed["confidence"],
                         "latency_ms": res.latency_ms,
                         "tokens": res.tokens,
+                        "tool_calls": res.tool_traces,
                         "failed": False,
                         "error": "",
                     }
@@ -1048,6 +1191,8 @@ async def run_deliberation_stream(
                 if ev["type"] == "rebuttal_ready":
                     t_rec = ev["turn"]
                     round_turns.append(t_rec)
+                    if t_rec.get("tool_calls"):
+                        session_tool_calls.extend(t_rec["tool_calls"])
                     if not t_rec.get("failed") and (t_rec.get("refined_proposal") or "").strip():
                         latest_proposals_by_alias[t_rec["alias"]] = t_rec["refined_proposal"]
                         if t_rec.get("key_rebuttal"):
@@ -1065,6 +1210,7 @@ async def run_deliberation_stream(
             integrate_ratio = sum(1 for t in valid_turns if t["stance_action"] in ("INTEGRATE", "PIVOT")) / max(1, len(valid_turns))
             est_conv = min(96, int(round(initial_scoreboard["consensus_index"] * 0.5 + avg_conf * 0.3 + integrate_ratio * 25)))
             session["rebuttal_rounds"].append({"round_num": r_num, "turns": round_turns, "avg_confidence": avg_conf})
+            session["tool_calls"] = list(session_tool_calls)
             session["metrics"]["convergence_curve"].append(
                 {"stage": f"第 {r_num} 轮交锋", "consensus_index": est_conv, "kendalls_w": round(est_conv / 100.0, 2)}
             )
@@ -1278,6 +1424,9 @@ async def run_deliberation_stream(
         usr_parts.append("【交锋中各方的反驳与吸收】\n" + "\n".join(rebuttal_highlights))
     if vote_lines:
         usr_parts.append("【终局投票理由与提醒】\n" + "\n".join(vote_lines))
+    evidence_txt = _verified_evidence_block()
+    if evidence_txt:
+        usr_parts.append("【讨论期间工具查证得到的客观证据（请在结论中优先采信并引用）】\n" + evidence_txt)
     if failed_notes:
         usr_parts.append("【注：以下模型本次调用失败未计入】\n" + "\n".join(failed_notes))
     usr_parts.append("请输出最终综合建议：")

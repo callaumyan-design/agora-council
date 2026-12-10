@@ -29,6 +29,8 @@ type StoredSettings struct {
 	ArbiterProvider       string              `json:"arbiter_provider"`
 	ArbiterModel          string              `json:"arbiter_model"`
 	BridgeToken           string              `json:"bridge_token"`
+	ToolsConfig           ToolsConfig         `json:"tools_config"`
+	ExternalAPIToken      string              `json:"external_api_token"`
 }
 
 type Storage struct {
@@ -91,6 +93,8 @@ func NewStorage(dataDir string) (*Storage, error) {
 			ArbiterProvider:       "auto",
 			ArbiterModel:          "auto",
 			BridgeToken:           "agb_" + randomHex(12),
+			ToolsConfig:           DefaultToolsConfig(),
+			ExternalAPIToken:      strings.TrimSpace(os.Getenv("AGORA_EXTERNAL_API_TOKEN")),
 		},
 	}
 	st.loadSettingsFromDisk()
@@ -112,6 +116,7 @@ func (s *Storage) loadSettingsFromDisk() {
 		return
 	}
 	var loaded StoredSettings
+	loaded.ToolsConfig = DefaultToolsConfig()
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return
 	}
@@ -141,6 +146,10 @@ func (s *Storage) loadSettingsFromDisk() {
 	}
 	if loaded.BridgeToken == "" {
 		loaded.BridgeToken = "agb_" + randomHex(12)
+	}
+	loaded.ToolsConfig = NormalizeToolsConfig(loaded.ToolsConfig)
+	if strings.TrimSpace(loaded.ExternalAPIToken) == "" {
+		loaded.ExternalAPIToken = strings.TrimSpace(os.Getenv("AGORA_EXTERNAL_API_TOKEN"))
 	}
 	s.settings = loaded
 }
@@ -206,6 +215,7 @@ func (s *Storage) EffectiveSettingsSnapshot() StoredSettings {
 	cp.FetchedModels = fetchedModels
 	cp.ModelLabels = modelLabels
 	cp.DefaultSeats = seats
+	cp.ToolsConfig = NormalizeToolsConfig(s.settings.ToolsConfig)
 	return cp
 }
 
@@ -283,21 +293,24 @@ func (s *Storage) GetPublicSettings(bridge *BridgeHub) map[string]any {
 	}
 
 	return map[string]any{
-		"providers":           provStatus,
-		"any_live_provider":   anyLive || usesManual,
-		"effective_live_mode": (anyLive || usesManual) && !snap.ForceDemoMode,
-		"force_demo_mode":     snap.ForceDemoMode,
-		"cli_paths":           snap.CLIPaths,
-		"enabled_models":      snap.EnabledModels,
-		"fetched_models":      snap.FetchedModels,
-		"model_labels":        snap.ModelLabels,
-		"custom_base_url":     snap.CustomBaseURL,
-		"custom_model_hint":   snap.CustomModelHint,
-		"ollama_base_url":     snap.OllamaBaseURL,
-		"ollama_enabled":      snap.OllamaEnabled,
-		"default_seats":       snap.DefaultSeats,
-		"arbiter_provider":    snap.ArbiterProvider,
-		"arbiter_model":       snap.ArbiterModel,
+		"providers":                 provStatus,
+		"any_live_provider":         anyLive || usesManual,
+		"effective_live_mode":       (anyLive || usesManual) && !snap.ForceDemoMode,
+		"force_demo_mode":           snap.ForceDemoMode,
+		"cli_paths":                 snap.CLIPaths,
+		"enabled_models":            snap.EnabledModels,
+		"fetched_models":            snap.FetchedModels,
+		"model_labels":              snap.ModelLabels,
+		"custom_base_url":           snap.CustomBaseURL,
+		"custom_model_hint":         snap.CustomModelHint,
+		"ollama_base_url":           snap.OllamaBaseURL,
+		"ollama_enabled":            snap.OllamaEnabled,
+		"default_seats":             snap.DefaultSeats,
+		"arbiter_provider":          snap.ArbiterProvider,
+		"arbiter_model":             snap.ArbiterModel,
+		"tools_config":              snap.ToolsConfig,
+		"has_external_api_token":    strings.TrimSpace(snap.ExternalAPIToken) != "",
+		"external_api_token_masked": maskSecret(snap.ExternalAPIToken),
 	}
 }
 
@@ -361,6 +374,17 @@ func (s *Storage) UpdateSettings(payload map[string]any, bridge *BridgeHub) map[
 				s.settings.ModelLabels[k] = v
 			}
 		}
+	}
+	if rawTC, ok := payload["tools_config"]; ok && rawTC != nil {
+		if b, err := json.Marshal(rawTC); err == nil {
+			parsed := DefaultToolsConfig()
+			if json.Unmarshal(b, &parsed) == nil {
+				s.settings.ToolsConfig = NormalizeToolsConfig(parsed)
+			}
+		}
+	}
+	if v, ok := payload["external_api_token"].(string); ok {
+		s.settings.ExternalAPIToken = strings.TrimSpace(v)
 	}
 	if v, ok := payload["custom_base_url"].(string); ok {
 		s.settings.CustomBaseURL = strings.TrimSpace(v)
@@ -428,6 +452,7 @@ func (s *Storage) CreateSession(question, ctx, mode string, liveMode bool, seats
 		"final_votes":        []any{},
 		"final_scoreboard":   nil,
 		"synthesis":          nil,
+		"tool_calls":         []any{},
 		"metrics": map[string]any{
 			"total_tokens":       0,
 			"input_tokens":       0,
@@ -634,12 +659,30 @@ func ExportSessionMarkdown(sess map[string]any) string {
 			}
 		}
 	}
+	if tcs, ok := sess["tool_calls"].([]any); ok && len(tcs) > 0 {
+		sb.WriteString("\n---\n\n## 四、工具查证与外部证据记录\n\n")
+		for idx, item := range tcs {
+			if tc, ok := item.(map[string]any); ok {
+				okFlag, _ := tc["ok"].(bool)
+				tag := "成功"
+				if !okFlag {
+					tag = "失败"
+				}
+				argsB, _ := json.Marshal(tc["arguments"])
+				outPrev := strings.ReplaceAll(truncateRunes(asString(tc["output"]), 400), "\n", " ")
+				sb.WriteString(fmt.Sprintf("%d. **%s**（%s）调用 `%s` — `%s` · `%vms`\n   - 参数：`%s`\n   - 返回：%s\n",
+					idx+1, asString(tc["seat_name"]), asString(tc["phase"]), asString(tc["tool_name"]), tag, tc["latency_ms"], string(argsB), outPrev))
+			}
+		}
+	}
 	return sb.String()
 }
 
-func firstNonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return strings.TrimSpace(a)
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
 	}
-	return b
+	return ""
 }

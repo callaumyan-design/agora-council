@@ -34,8 +34,14 @@ import {
   formatMoney,
   getPreferredCurrency,
 } from "./token_cost.js";
+import {
+  createToolsCenterController,
+  renderToolCallsPanelHTML,
+  renderToolTraceBadgesHTML,
+} from "./tools_ui.js";
 
 let tokenCostCtrl = null;
+let toolsCenterCtrl = null;
 
 const state = {
   catalog: { providers: {}, stances: {}, templates: [] },
@@ -44,6 +50,7 @@ const state = {
   health: {},
   activeSeats: [],
   autoAssignRoles: true,
+  enableTools: true,
   selectedMode: "deep_debate",
   selectedRounds: 1,
   sessionsList: [],
@@ -155,10 +162,39 @@ function getFriendlyModelLabel(pid, modelId) {
   return modelId;
 }
 
+function syncToolsToggleUI() {
+  const btn = el("btn-toggle-tools");
+  const badge = el("tools-toggle-badge");
+  const label = el("tools-toggle-label");
+  if (!btn) return;
+  const tc = state.settings?.tools_config || {};
+  const globallyEnabled = tc.enabled !== false;
+  const armedCnt = toolsCenterCtrl ? toolsCenterCtrl.getArmedToolsCount() : 5;
+  const active = Boolean(state.enableTools && globallyEnabled && armedCnt > 0);
+  btn.classList.toggle("active", active);
+  if (label) label.textContent = active ? "工具查证" : "工具已关";
+  if (badge) badge.textContent = String(armedCnt);
+}
+
 async function init() {
   initTheme();
   bindStaticEvents();
   renderSampleScenarios();
+
+  toolsCenterCtrl = createToolsCenterController({
+    getSettings: () => state.settings,
+    onSettingsUpdated: (updated) => {
+      state.settings = updated;
+      const tc = updated?.tools_config || {};
+      state.enableTools = Boolean(tc.enabled !== false && tc.default_on_compose !== false);
+      syncToolsToggleUI();
+    },
+    copyTextSafe,
+    showFeedback: (msg) => {
+      const fb = el("settings-save-feedback");
+      if (fb) fb.textContent = msg;
+    },
+  });
 
   try {
     const [catalog, settings, sessData, subStatus, healthRes] = await Promise.all([
@@ -173,7 +209,10 @@ async function init() {
     state.subStatus = subStatus;
     state.health = healthRes || {};
     state.sessionsList = sessData.sessions || [];
+    const tc = settings?.tools_config || {};
+    state.enableTools = Boolean(tc.enabled !== false && tc.default_on_compose !== false);
     hydrateCachedModelsFromSettings();
+    await toolsCenterCtrl.refreshData().catch(() => {});
 
     if (state.health.version && el("app-version-tag")) {
       el("app-version-tag").textContent = `v${state.health.version}`;
@@ -187,6 +226,7 @@ async function init() {
     syncActiveSeatsWithValidModels(true);
     populateCustomAIProviderSelect();
     updateEngineStatusPill();
+    syncToolsToggleUI();
     renderAIPicker();
     renderSessionList();
 
@@ -471,7 +511,11 @@ function openUsagePage(force = false) {
 async function openSettingsPage() {
   switchView("settings");
   try {
-    state.subStatus = await fetchSubscriptionStatus();
+    const [subRes] = await Promise.all([
+      fetchSubscriptionStatus(),
+      toolsCenterCtrl?.refreshData(),
+    ]);
+    state.subStatus = subRes;
   } catch {
     // Keep cached subStatus
   }
@@ -659,6 +703,14 @@ function bindStaticEvents() {
     state.selectedRounds = Number(e.target.value) || 1;
   });
 
+  const toolsToggleBtn = el("btn-toggle-tools");
+  if (toolsToggleBtn) {
+    toolsToggleBtn.addEventListener("click", () => {
+      state.enableTools = !state.enableTools;
+      syncToolsToggleUI();
+    });
+  }
+
   const stopBtn = el("btn-stop-deliberation");
   if (stopBtn) {
     stopBtn.addEventListener("click", () => stopCurrentLiveDeliberation());
@@ -703,6 +755,7 @@ function bindStaticEvents() {
       rebuttal_rounds: state.selectedRounds,
       auto_assign_roles: state.autoAssignRoles,
       seats: seatsPayload,
+      enable_tools: state.enableTools,
     });
   });
 
@@ -795,8 +848,9 @@ function switchInspectorTab(tabKey) {
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabKey);
   });
-  ["propose", "critique", "rebuttal", "vote"].forEach((k) => {
-    el(`panel-${k}`).hidden = k !== tabKey;
+  ["propose", "critique", "rebuttal", "vote", "tools"].forEach((k) => {
+    const p = el(`panel-${k}`);
+    if (p) p.hidden = k !== tabKey;
   });
 }
 
@@ -1316,10 +1370,12 @@ function resetDeliberationDOM(question, context, mode) {
   el("panel-critique").innerHTML = "";
   el("panel-rebuttal").innerHTML = "";
   el("panel-vote").innerHTML = "";
+  if (el("panel-tools")) el("panel-tools").innerHTML = renderToolCallsPanelHTML([]);
   el("count-propose").textContent = "0";
   el("count-critique").textContent = "0";
   el("count-rebuttal").textContent = "0";
   el("count-vote").textContent = "0";
+  if (el("count-tools")) el("count-tools").textContent = "0";
 
   const isFast = mode === "fast_council";
   el("tab-rebuttal").hidden = isFast;
@@ -1384,6 +1440,9 @@ function createLiveRunState(question, context, mode, autoAssignRoles, defaultPha
     mode: mode || "deep_debate",
     liveMode: true,
     rolesAutoAssigned: Boolean(autoAssignRoles),
+    toolsEnabled: false,
+    availableTools: [],
+    toolCalls: [],
     phases: [...defaultPhases],
     currentPhase: "assign_roles",
     phaseEnteredAtMs: performance.now(),
@@ -1731,6 +1790,7 @@ function buildProposalCardHTML(p, isWaiting = false) {
     bodyHtml = isWaiting ? "等待开始思考…" : "正在独立思考与组织观点…";
   }
   const cursorCls = !p.ready && !p.failed ? "streaming-cursor" : "";
+  const toolBadges = renderToolTraceBadgesHTML(p.tool_calls || []);
   return `
     <div id="prop-card-${escapeHtml(p.seat_id)}" class="${cardCls}">
       <div class="delib-card-head">
@@ -1742,6 +1802,7 @@ function buildProposalCardHTML(p, isWaiting = false) {
         </div>
         <span class="alias-pill">方案 ${escapeHtml(p.alias || "")}</span>
       </div>
+      <div id="prop-tools-${escapeHtml(p.seat_id)}">${toolBadges}</div>
       <div id="prop-body-${escapeHtml(p.seat_id)}" class="md-prose ${cursorCls}">${bodyHtml}</div>
     </div>
   `;
@@ -1752,10 +1813,14 @@ function hydrateLiveRunDOM(run) {
   resetDeliberationDOM(run.question, run.context, run.mode);
   const engineBadge = run.liveMode ? "真实模型讨论" : "离线演示沙盒";
   const roleBadge = run.rolesAutoAssigned ? `<span class="alias-pill">${iconSvg("tally", 12)} 自动分配视角</span>` : "";
+  const toolsBadge = run.toolsEnabled
+    ? `<span class="alias-pill">${iconSvg("wrench", 12)} 工具查证 (${(run.availableTools || []).length})</span>`
+    : "";
   el("active-session-meta").innerHTML = `
     <span class="alias-pill">${escapeHtml(MODE_NAMES[run.mode] || run.mode)}</span>
     <span class="alias-pill">${escapeHtml(engineBadge)}</span>
     ${roleBadge}
+    ${toolsBadge}
   `;
   renderAssignedRosterStrip(run.seats || []);
 
@@ -1860,6 +1925,10 @@ function hydrateLiveRunDOM(run) {
     .join("");
   el("panel-vote").innerHTML = voteHtml;
   el("count-vote").textContent = String(Object.keys(run.votesBySeat).length);
+
+  // Phase 5 tool verification audit log
+  if (el("panel-tools")) el("panel-tools").innerHTML = renderToolCallsPanelHTML(run.toolCalls || []);
+  if (el("count-tools")) el("count-tools").textContent = String((run.toolCalls || []).length);
 
   // Scoreboard & Telemetry
   state.convergenceCurve = [...(run.convergenceCurve || [])];
@@ -1968,7 +2037,7 @@ async function launchDeliberation(payload) {
 async function launchFollowUp(parentSessionId, constraint) {
   await runStreamPipeline(
     `/api/sessions/${encodeURIComponent(parentSessionId)}/followup/stream`,
-    { constraint, mode: "deep_debate", rebuttal_rounds: 1 },
+    { constraint, mode: "deep_debate", rebuttal_rounds: 1, enable_tools: state.enableTools },
     `【补充条件再讨论】${constraint}`,
     `延续前序讨论 ${parentSessionId}`,
     "deep_debate",
@@ -1986,6 +2055,8 @@ function handleStreamEvent(evt) {
       run.sessionId = evt.session_id;
       run.liveMode = Boolean(evt.live_mode);
       run.rolesAutoAssigned = Boolean(evt.roles_auto_assigned);
+      run.toolsEnabled = Boolean(evt.tools_enabled);
+      run.availableTools = evt.available_tools || [];
       run.phases = evt.phases || run.phases;
       run.seats = evt.seats || [];
       run.proposalOrder = run.seats.map((s) => s.seat_id);
@@ -1994,6 +2065,7 @@ function handleStreamEvent(evt) {
           ...s,
           content: "",
           streamText: "",
+          tool_calls: [],
           ready: false,
           failed: false,
           error: "",
@@ -2005,6 +2077,69 @@ function handleStreamEvent(evt) {
       }
       refreshSessionsList().catch(() => {});
       syncLiveNavigationUI();
+      return;
+    }
+
+    case "tool_call": {
+      const rec = {
+        call_id: evt.call_id || `tc_${Date.now()}`,
+        phase: evt.phase || "propose",
+        seat_id: evt.seat_id || "",
+        seat_name: evt.seat_name || evt.seat_id || "",
+        tool_name: evt.tool_name || "",
+        arguments: evt.arguments || {},
+        pending: true,
+        ok: true,
+        output: "",
+        latency_ms: 0,
+      };
+      run.toolCalls.push(rec);
+      const seatEntry = run.proposalsBySeat[rec.seat_id];
+      if (seatEntry && rec.phase === "propose") {
+        seatEntry.tool_calls = [...(seatEntry.tool_calls || []), rec];
+      }
+      if (live) {
+        if (el("count-tools")) el("count-tools").textContent = String(run.toolCalls.length);
+        if (el("panel-tools")) el("panel-tools").innerHTML = renderToolCallsPanelHTML(run.toolCalls);
+        const slot = el(`prop-tools-${rec.seat_id}`);
+        if (slot && seatEntry) slot.innerHTML = renderToolTraceBadgesHTML(seatEntry.tool_calls);
+      }
+      return;
+    }
+
+    case "tool_result": {
+      const idx = run.toolCalls.findIndex(
+        (t) => t.call_id && t.call_id === evt.call_id && t.seat_id === evt.seat_id
+      );
+      const updated = {
+        call_id: evt.call_id || "",
+        phase: evt.phase || "propose",
+        seat_id: evt.seat_id || "",
+        seat_name: evt.seat_name || evt.seat_id || "",
+        tool_name: evt.tool_name || "",
+        arguments: evt.arguments || {},
+        pending: false,
+        ok: evt.ok !== false,
+        output: evt.output || "",
+        latency_ms: evt.latency_ms || 0,
+      };
+      if (idx >= 0) run.toolCalls[idx] = updated;
+      else run.toolCalls.push(updated);
+
+      const seatEntry = run.proposalsBySeat[updated.seat_id];
+      if (seatEntry && updated.phase === "propose") {
+        const list = [...(seatEntry.tool_calls || [])];
+        const sIdx = list.findIndex((t) => t.call_id === updated.call_id);
+        if (sIdx >= 0) list[sIdx] = updated;
+        else list.push(updated);
+        seatEntry.tool_calls = list;
+      }
+      if (live) {
+        if (el("count-tools")) el("count-tools").textContent = String(run.toolCalls.length);
+        if (el("panel-tools")) el("panel-tools").innerHTML = renderToolCallsPanelHTML(run.toolCalls);
+        const slot = el(`prop-tools-${updated.seat_id}`);
+        if (slot && seatEntry) slot.innerHTML = renderToolTraceBadgesHTML(seatEntry.tool_calls);
+      }
       return;
     }
 
@@ -2606,6 +2741,7 @@ async function loadHistoricalSession(sessionId) {
           </div>
           <span class="alias-pill">方案 ${escapeHtml(p.alias)}</span>
         </div>
+        ${renderToolTraceBadgesHTML(p.tool_calls || [])}
         ${
           p.failed
             ? `<div class="delib-error-box"><strong>模型调用失败（未计入本轮讨论）：</strong>${escapeHtml(p.error || "未返回有效内容")}</div>`
@@ -2640,6 +2776,10 @@ async function loadHistoricalSession(sessionId) {
   el("count-vote").textContent = String(votes.length);
   el("panel-vote").innerHTML = votes.map(buildVoteCardHTML).join("");
 
+  const savedTools = sess.tool_calls || [];
+  if (el("count-tools")) el("count-tools").textContent = String(savedTools.length);
+  if (el("panel-tools")) el("panel-tools").innerHTML = renderToolCallsPanelHTML(savedTools);
+
   const sb = sess.final_scoreboard || sess.initial_scoreboard;
   state.convergenceCurve = sess.metrics?.convergence_curve || [];
   if (sb) {
@@ -2670,6 +2810,7 @@ function renderSettingsPage() {
   renderAPIKeySections();
   renderProviderModelSlot("ollama");
   renderProviderModelSlot("custom");
+  toolsCenterCtrl?.render();
   renderAdvancedBridgeMCP();
 }
 

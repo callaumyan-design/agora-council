@@ -321,9 +321,12 @@ async def discover_subscription_models(sub_id: str, custom_binary_path: str = ""
 
 def _build_clean_subscription_env(sub_id: str, preserve_api_env: bool = False) -> Dict[str, str]:
     """Build subprocess environment ensuring subscription OAuth is preferred over stray API keys."""
+    from .tools import DEPTH_ENV_VAR, current_call_depth
+
     env = dict(os.environ)
     env["NO_COLOR"] = "1"
     env["TERM"] = "dumb"
+    env[DEPTH_ENV_VAR] = str(current_call_depth() + 1)
     if not preserve_api_env:
         for k in SUBSCRIPTION_SPECS.get(sub_id, {}).get("strip_env_keys", []):
             env.pop(k, None)
@@ -331,9 +334,13 @@ def _build_clean_subscription_env(sub_id: str, preserve_api_env: bool = False) -
 
 
 def _combine_prompts(system_prompt: str, user_prompt: str) -> str:
-    guard = (
-        "请直接用纯文本或要求的 JSON 回答，不要调用任何本地工具、不要读写文件或执行命令。\n\n"
-    )
+    if "<tool_call>" in (system_prompt or ""):
+        guard = (
+            "请勿自行执行本地 Shell 命令、不要读写本地文件；"
+            "如需核验信息，请严格按下方提示输出 <tool_call> 标签由枢机代为安全执行。\n\n"
+        )
+    else:
+        guard = "请直接用纯文本或要求的 JSON 回答，不要调用任何本地工具、不要读写文件或执行命令。\n\n"
     if system_prompt:
         return f"{guard}【角色与要求】\n{system_prompt}\n\n{user_prompt}"
     return f"{guard}{user_prompt}"

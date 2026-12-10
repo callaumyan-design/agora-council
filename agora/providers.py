@@ -31,6 +31,7 @@ class LLMCallResult:
         exact_usage: bool = False,
         routed_note: str = "",
         error: Optional[str] = None,
+        tool_traces: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.content = content
         self.reasoning = reasoning
@@ -46,6 +47,7 @@ class LLMCallResult:
         self.exact_usage = exact_usage
         self.routed_note = routed_note
         self.error = error
+        self.tool_traces: List[Dict[str, Any]] = list(tool_traces or [])
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -818,3 +820,514 @@ async def test_provider_connection(
         "sample": res.content[:60],
         "latency_ms": res.latency_ms,
     }
+
+
+def _merge_usage(acc: LLMCallResult, step: LLMCallResult) -> None:
+    acc.input_tokens += step.input_tokens
+    acc.output_tokens += step.output_tokens
+    acc.cache_read_tokens += step.cache_read_tokens
+    acc.cache_write_tokens += step.cache_write_tokens
+    acc.reasoning_tokens += step.reasoning_tokens
+    acc.tokens += step.tokens
+    acc.latency_ms += step.latency_ms
+    acc.exact_usage = acc.exact_usage or step.exact_usage
+    if step.reasoning:
+        acc.reasoning = f"{acc.reasoning}\n{step.reasoning}".strip() if acc.reasoning else step.reasoning
+
+
+async def _emit_tool_cb(cb: Optional[Callable[[Dict[str, Any]], Any]], payload: Dict[str, Any]) -> None:
+    if not cb:
+        return
+    res = cb(payload)
+    if asyncio.iscoroutine(res):
+        await res
+
+
+async def _universal_tool_loop(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    tool_registry: Any,
+    max_tool_steps: int,
+    on_chunk: Optional[Callable[[str], Any]],
+    on_tool_event: Optional[Callable[[Dict[str, Any]], Any]],
+    timeout_sec: float,
+    bridge_hub: Any,
+) -> Tuple[LLMCallResult, List[Dict[str, Any]]]:
+    """Model-agnostic <tool_call> loop for local subscription CLIs & gateways without native tool_calls."""
+    from .tools import parse_inline_tool_calls, strip_inline_tool_calls
+
+    tool_guide = tool_registry.to_prompt_instructions()
+    aug_sys = f"{system_prompt}\n\n{tool_guide}".strip() if tool_guide else system_prompt
+    cur_user = user_prompt
+    traces: List[Dict[str, Any]] = []
+    acc = LLMCallResult(content="", provider=provider, model=model)
+
+    for step in range(max_tool_steps + 1):
+        is_final_forced = step == max_tool_steps
+        step_sys = system_prompt if is_final_forced else aug_sys
+        step_chunks: List[str] = []
+
+        async def _capture_chunk(piece: str) -> None:
+            step_chunks.append(piece)
+            if is_final_forced and on_chunk:
+                r = on_chunk(piece)
+                if asyncio.iscoroutine(r):
+                    await r
+
+        step_res = await stream_llm_completion(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=step_sys,
+            user_prompt=cur_user,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_chunk=_capture_chunk if is_final_forced else None,
+            timeout_sec=timeout_sec,
+            bridge_hub=bridge_hub,
+        )
+        _merge_usage(acc, step_res)
+        if step_res.error:
+            acc.error = step_res.error
+            acc.content = strip_inline_tool_calls(step_res.content)
+            return acc, traces
+
+        calls = [] if is_final_forced else parse_inline_tool_calls(step_res.content)
+        if not calls:
+            final_text = strip_inline_tool_calls(step_res.content) or step_res.content
+            acc.content = final_text
+            if not is_final_forced and on_chunk and final_text:
+                r = on_chunk(final_text)
+                if asyncio.iscoroutine(r):
+                    await r
+            return acc, traces
+
+        # Execute requested tool calls concurrently
+        tool_blocks: List[str] = []
+        for idx, c in enumerate(calls[:4]):
+            call_id = f"tc_{step}_{idx}"
+            t_name = c["name"]
+            t_args = c["arguments"]
+            await _emit_tool_cb(
+                on_tool_event,
+                {"kind": "tool_call", "call_id": call_id, "tool_name": t_name, "arguments": t_args},
+            )
+            exec_res = await tool_registry.execute(t_name, t_args)
+            rec = {
+                "call_id": call_id,
+                "tool_name": t_name,
+                "arguments": t_args,
+                "ok": bool(exec_res.get("ok")),
+                "output": str(exec_res.get("output") or ""),
+                "latency_ms": int(exec_res.get("latency_ms") or 0),
+            }
+            traces.append(rec)
+            await _emit_tool_cb(on_tool_event, {"kind": "tool_result", **rec})
+            tool_blocks.append(f'<tool_result name="{t_name}" ok="{rec["ok"]}">\n{rec["output"]}\n</tool_result>')
+
+        cur_user = (
+            f"{cur_user}\n\n"
+            f"【你刚才请求的工具查证结果】\n" + "\n\n".join(tool_blocks) + "\n\n"
+            "请基于上述真实工具返回结果继续完成你的分析；如仍需查证可再发 <tool_call>，否则请直接输出最终中文正文（不要再包含 <tool_call> 标签）。"
+        )
+
+    return acc, traces
+
+
+async def _openai_native_tool_loop(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    tool_registry: Any,
+    max_tool_steps: int,
+    on_chunk: Optional[Callable[[str], Any]],
+    on_tool_event: Optional[Callable[[Dict[str, Any]], Any]],
+    timeout_sec: float,
+) -> Tuple[Optional[LLMCallResult], List[Dict[str, Any]], bool]:
+    """Native OpenAI chat/completions tool-calling loop.
+
+    Returns (result_or_None, traces, should_fallback_to_universal).
+    """
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://agora-council.local"
+        headers["X-Title"] = "Agora Council"
+
+    messages: List[Dict[str, Any]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+
+    tools_schema = tool_registry.to_openai_tools()
+    traces: List[Dict[str, Any]] = []
+    acc = LLMCallResult(content="", provider=provider, model=model)
+    is_reasoning_model = any(tag in model.lower() for tag in ("o1", "o3", "o4", "reasoner", "qwq"))
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
+        for step in range(max_tool_steps + 1):
+            t0 = time.perf_counter()
+            allow_tools = step < max_tool_steps and bool(tools_schema)
+            body: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "stream": False,
+            }
+            if not is_reasoning_model:
+                body["temperature"] = temperature
+                body["max_tokens"] = max(max_tokens, 8192) if max_tokens > 0 else 8192
+            if allow_tools:
+                body["tools"] = tools_schema
+                body["tool_choice"] = "auto"
+
+            resp = await client.post(url, headers=headers, json=body)
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code >= 400:
+                err_txt = resp.text[:400]
+                low = err_txt.lower()
+                if step == 0 and resp.status_code in (400, 404, 422) and any(
+                    kw in low for kw in ("tool", "function", "unsupported", "not support", "invalid")
+                ):
+                    return None, [], True
+                acc.latency_ms += elapsed
+                acc.error = f"HTTP {resp.status_code}: {err_txt}"
+                return acc, traces, False
+
+            data = resp.json()
+            usage = data.get("usage") if isinstance(data, dict) else None
+            step_res = LLMCallResult(content="", provider=provider, model=model, latency_ms=elapsed)
+            if isinstance(usage, dict):
+                pt = _pos_int(usage.get("prompt_tokens")) or _pos_int(usage.get("input_tokens"))
+                ct = _pos_int(usage.get("completion_tokens")) or _pos_int(usage.get("output_tokens"))
+                if pt > 0 or ct > 0:
+                    step_res.exact_usage = True
+                    cr = _pos_int(usage.get("prompt_cache_hit_tokens")) or _pos_int(
+                        (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                        if isinstance(usage.get("prompt_tokens_details"), dict)
+                        else 0
+                    )
+                    cw = _pos_int(usage.get("cache_creation_input_tokens"))
+                    step_res.cache_read_tokens = cr
+                    step_res.cache_write_tokens = cw
+                    step_res.input_tokens = max(0, pt - cr - cw)
+                    step_res.output_tokens = ct
+                    step_res.tokens = step_res.input_tokens + ct + cr + cw
+
+            choices = data.get("choices") or []
+            if not choices:
+                _merge_usage(acc, step_res)
+                acc.error = "模型返回为空（无 choices）"
+                return acc, traces, False
+
+            msg = choices[0].get("message") or {}
+            content_piece = str(msg.get("content") or "").strip()
+            r_piece = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            step_res.reasoning = r_piece
+            if not step_res.exact_usage:
+                step_res.input_tokens = estimate_text_tokens(json.dumps(messages, ensure_ascii=False))
+                step_res.output_tokens = estimate_text_tokens(content_piece) + estimate_text_tokens(r_piece)
+                step_res.tokens = max(1, step_res.input_tokens + step_res.output_tokens)
+            _merge_usage(acc, step_res)
+
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls or not allow_tools:
+                acc.content = content_piece
+                if on_chunk and content_piece:
+                    r = on_chunk(content_piece)
+                    if asyncio.iscoroutine(r):
+                        await r
+                return acc, traces, False
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tool_calls,
+                }
+            )
+            for idx, tc in enumerate(tool_calls[:5]):
+                call_id = str(tc.get("id") or f"call_{step}_{idx}")
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    parsed_args = {}
+                await _emit_tool_cb(
+                    on_tool_event,
+                    {"kind": "tool_call", "call_id": call_id, "tool_name": t_name, "arguments": parsed_args},
+                )
+                exec_res = await tool_registry.execute(t_name, parsed_args)
+                rec = {
+                    "call_id": call_id,
+                    "tool_name": t_name,
+                    "arguments": parsed_args,
+                    "ok": bool(exec_res.get("ok")),
+                    "output": str(exec_res.get("output") or ""),
+                    "latency_ms": int(exec_res.get("latency_ms") or 0),
+                }
+                traces.append(rec)
+                await _emit_tool_cb(on_tool_event, {"kind": "tool_result", **rec})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": t_name,
+                        "content": rec["output"],
+                    }
+                )
+
+    return acc, traces, False
+
+
+async def _anthropic_native_tool_loop(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    tool_registry: Any,
+    max_tool_steps: int,
+    on_chunk: Optional[Callable[[str], Any]],
+    on_tool_event: Optional[Callable[[Dict[str, Any]], Any]],
+    timeout_sec: float,
+) -> Tuple[Optional[LLMCallResult], List[Dict[str, Any]], bool]:
+    url = f"{base_url.rstrip('/')}/messages"
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    messages: List[Dict[str, Any]] = [{"role": "user", "content": user_prompt}]
+    tools_schema = tool_registry.to_anthropic_tools()
+    traces: List[Dict[str, Any]] = []
+    acc = LLMCallResult(content="", provider=provider, model=model)
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
+        for step in range(max_tool_steps + 1):
+            t0 = time.perf_counter()
+            allow_tools = step < max_tool_steps and bool(tools_schema)
+            body: Dict[str, Any] = {
+                "model": model,
+                "max_tokens": max(max_tokens, 4096),
+                "temperature": min(1.0, temperature),
+                "messages": messages,
+            }
+            if system_prompt:
+                body["system"] = system_prompt
+            if allow_tools:
+                body["tools"] = tools_schema
+
+            resp = await client.post(url, headers=headers, json=body)
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code >= 400:
+                err_txt = resp.text[:400]
+                if step == 0 and resp.status_code in (400, 422) and "tool" in err_txt.lower():
+                    return None, [], True
+                acc.latency_ms += elapsed
+                acc.error = f"HTTP {resp.status_code}: {err_txt}"
+                return acc, traces, False
+
+            data = resp.json()
+            usage = data.get("usage") if isinstance(data, dict) else None
+            step_res = LLMCallResult(content="", provider=provider, model=model, latency_ms=elapsed)
+            if isinstance(usage, dict):
+                step_res.input_tokens = _pos_int(usage.get("input_tokens"))
+                step_res.output_tokens = _pos_int(usage.get("output_tokens"))
+                step_res.cache_read_tokens = _pos_int(usage.get("cache_read_input_tokens"))
+                step_res.cache_write_tokens = _pos_int(usage.get("cache_creation_input_tokens"))
+                step_res.tokens = (
+                    step_res.input_tokens + step_res.output_tokens + step_res.cache_read_tokens + step_res.cache_write_tokens
+                )
+                step_res.exact_usage = step_res.tokens > 0
+            _merge_usage(acc, step_res)
+
+            blocks = data.get("content") or []
+            text_parts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            tool_uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+            joined_text = "\n".join(p for p in text_parts if p).strip()
+
+            if not tool_uses or not allow_tools:
+                acc.content = joined_text
+                if on_chunk and joined_text:
+                    r = on_chunk(joined_text)
+                    if asyncio.iscoroutine(r):
+                        await r
+                return acc, traces, False
+
+            messages.append({"role": "assistant", "content": blocks})
+            result_blocks: List[Dict[str, Any]] = []
+            for idx, tu in enumerate(tool_uses[:5]):
+                call_id = str(tu.get("id") or f"toolu_{step}_{idx}")
+                t_name = str(tu.get("name") or "").strip()
+                t_args = tu.get("input") if isinstance(tu.get("input"), dict) else {}
+                await _emit_tool_cb(
+                    on_tool_event,
+                    {"kind": "tool_call", "call_id": call_id, "tool_name": t_name, "arguments": t_args},
+                )
+                exec_res = await tool_registry.execute(t_name, t_args)
+                rec = {
+                    "call_id": call_id,
+                    "tool_name": t_name,
+                    "arguments": t_args,
+                    "ok": bool(exec_res.get("ok")),
+                    "output": str(exec_res.get("output") or ""),
+                    "latency_ms": int(exec_res.get("latency_ms") or 0),
+                }
+                traces.append(rec)
+                await _emit_tool_cb(on_tool_event, {"kind": "tool_result", **rec})
+                result_blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": rec["output"],
+                        "is_error": not rec["ok"],
+                    }
+                )
+            messages.append({"role": "user", "content": result_blocks})
+
+    return acc, traces, False
+
+
+async def complete_llm_with_tools(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.6,
+    max_tokens: int = 4096,
+    tool_registry: Any = None,
+    max_tool_steps: int = 3,
+    on_chunk: Optional[Callable[[str], Any]] = None,
+    on_tool_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    timeout_sec: float = 150.0,
+    bridge_hub: Any = None,
+) -> Tuple[LLMCallResult, List[Dict[str, Any]]]:
+    """Execute an LLM turn equipped with tools (native OpenAI/Anthropic function calling + universal CLI fallback)."""
+    if tool_registry is None or not tool_registry.list_tools():
+        res = await stream_llm_completion(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_chunk=on_chunk,
+            timeout_sec=timeout_sec,
+            bridge_hub=bridge_hub,
+        )
+        return res, []
+
+    protocol = PROVIDER_CATALOG.get(provider, {}).get("protocol", "openai")
+    steps = max(1, min(6, int(max_tool_steps or 3)))
+
+    try:
+        if protocol == "subscription_cli":
+            return await _universal_tool_loop(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tool_registry=tool_registry,
+                max_tool_steps=steps,
+                on_chunk=on_chunk,
+                on_tool_event=on_tool_event,
+                timeout_sec=timeout_sec,
+                bridge_hub=bridge_hub,
+            )
+
+        if protocol == "anthropic":
+            res, traces, fb = await _anthropic_native_tool_loop(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tool_registry=tool_registry,
+                max_tool_steps=steps,
+                on_chunk=on_chunk,
+                on_tool_event=on_tool_event,
+                timeout_sec=timeout_sec,
+            )
+            if not fb and res is not None:
+                return res, traces
+        else:
+            res, traces, fb = await _openai_native_tool_loop(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tool_registry=tool_registry,
+                max_tool_steps=steps,
+                on_chunk=on_chunk,
+                on_tool_event=on_tool_event,
+                timeout_sec=timeout_sec,
+            )
+            if not fb and res is not None:
+                return res, traces
+
+        # Transparent fallback to universal <tool_call> protocol when gateway rejects native `tools`
+        return await _universal_tool_loop(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tool_registry=tool_registry,
+            max_tool_steps=steps,
+            on_chunk=on_chunk,
+            on_tool_event=on_tool_event,
+            timeout_sec=timeout_sec,
+            bridge_hub=bridge_hub,
+        )
+    except Exception as exc:
+        return (
+            LLMCallResult(
+                content="",
+                provider=provider,
+                model=model,
+                error=f"{type(exc).__name__}: {exc}",
+            ),
+            [],
+        )
+

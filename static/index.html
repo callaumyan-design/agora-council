@@ -100,7 +100,7 @@
             <span id="theme-toggle-label">昼色</span>
           </button>
 
-          <span id="app-version-tag" class="rail-version">v2.6.1</span>
+          <span id="app-version-tag" class="rail-version">v2.7.0</span>
         </div>
       </div>
     </header>
@@ -245,6 +245,12 @@
               </div>
 
               <div class="composer-submit-group">
+                <button type="button" id="btn-toggle-tools" class="tools-toggle-pill active" title="开启后参会 AI 可在讨论中自主调用搜索、财务计算、外部 MCP 等工具核验事实">
+                  <svg viewBox="0 0 24 24" width="13" height="13" class="svg-icon" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 2.3-2.3z"/></svg>
+                  <span id="tools-toggle-label">工具查证</span>
+                  <span id="tools-toggle-badge" class="tools-toggle-badge">5</span>
+                </button>
+
                 <label id="rounds-wrapper" class="rounds-control" for="select-rounds">
                   <span>交锋</span>
                   <select id="select-rounds" class="rounds-select">
@@ -377,12 +383,17 @@
               <svg viewBox="0 0 24 24" width="14" height="14" class="svg-icon" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11h14v9H5zm4-7h6v7H9z"/></svg>
               <span>4. 终局投票 (<span id="count-vote">0</span>)</span>
             </button>
+            <button type="button" id="tab-tools" class="inspector-tab" data-tab="tools">
+              <svg viewBox="0 0 24 24" width="14" height="14" class="svg-icon" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 2.3-2.3z"/></svg>
+              <span>5. 工具查证 (<span id="count-tools">0</span>)</span>
+            </button>
           </div>
 
           <div id="panel-propose" class="proposals-grid"></div>
           <div id="panel-critique" class="stack-col" hidden></div>
           <div id="panel-rebuttal" class="stack-col" hidden></div>
           <div id="panel-vote" class="proposals-grid" hidden></div>
+          <div id="panel-tools" class="stack-col" hidden></div>
         </section>
 
         <!-- VIEW C: Dedicated Full Settings Page -->
@@ -390,7 +401,7 @@
           <div class="settings-page-header">
             <div>
               <h1 id="settings-heading">枢机署 · 模型与连接设置</h1>
-              <p class="settings-page-sub">配置本机 AI 应用路径或云端 API 密钥，所有配置均保存在本地。</p>
+              <p class="settings-page-sub">配置本机 AI 应用路径、云端 API 密钥与双向工具/MCP 接入，所有配置均保存在本地。</p>
             </div>
             <div class="settings-header-actions">
               <span id="settings-save-feedback" class="settings-feedback"></span>
@@ -486,7 +497,10 @@
             </div>
           </div>
 
-          <!-- Settings Section 3: Advanced (Bridge, MCP, Web-only Downloads) -->
+          <!-- Settings Section 3: Bidirectional Tool & MCP Hub (v2.7.0) -->
+          <div id="tools-center-section" class="settings-section-card corner-gold"></div>
+
+          <!-- Settings Section 4: Advanced (Bridge, MCP, Web-only Downloads) -->
           <details class="settings-section-card settings-accordion-card">
             <summary class="settings-accordion-summary">
               <span>高级连接：远程桥接脚本、MCP 协议挂载与网页接力说明</span>

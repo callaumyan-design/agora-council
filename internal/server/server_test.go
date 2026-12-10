@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -81,8 +82,8 @@ func TestStandaloneServerEndToEnd(t *testing.T) {
 	var healthObj map[string]any
 	_ = json.NewDecoder(resHealth.Body).Decode(&healthObj)
 	resHealth.Body.Close()
-	if healthObj["version"] != "2.6.1" {
-		t.Fatalf("expected version 2.6.1, got %v", healthObj["version"])
+	if healthObj["version"] != "2.7.0" {
+		t.Fatalf("expected version 2.7.0, got %v", healthObj["version"])
 	}
 	if _, ok := healthObj["desktop_app"]; !ok {
 		t.Fatalf("health response missing desktop_app field")
@@ -380,3 +381,165 @@ func TestTokenCostPricingAndReport(t *testing.T) {
 		t.Fatalf("hourly sum %d != total %d", hSum, tot.Total)
 	}
 }
+
+func TestBidirectionalToolsAndInboundMCP(t *testing.T) {
+	// 1. Safe calculator & SSRF guard
+	calcOut, err := server.SafeCalculate("compound(300000, 0.035, 2)")
+	if err != nil || !strings.Contains(calcOut, "321367.5") {
+		t.Fatalf("unexpected calculator output: %s err=%v", calcOut, err)
+	}
+	if _, err := server.SafeCalculate("2 ^ 99999"); err == nil {
+		t.Fatalf("expected huge exponent rejection")
+	}
+	for _, bad := range []string{"http://127.0.0.1:8000/", "http://localhost/", "http://169.254.169.254/latest", "file:///etc/passwd"} {
+		if err := server.ValidateOutboundURL(bad, false); err == nil {
+			t.Fatalf("expected SSRF rejection for %s", bad)
+		}
+	}
+
+	// 2. Native OpenAI tool-calling loop against mock HTTP server
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		hasToolRes := false
+		toolContent := ""
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok && mm["role"] == "tool" {
+				hasToolRes = true
+				toolContent, _ = mm["content"].(string)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !hasToolRes {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []map[string]any{{
+							"id": "call_1", "type": "function",
+							"function": map[string]any{"name": "calculate", "arguments": `{"expression":"25 * 40"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": "工具算得：" + toolContent},
+			}},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	reg := server.NewToolRegistry(server.DefaultToolsConfig(), nil)
+	res, traces := server.CallLiveModelWithTools(
+		context.Background(),
+		server.ResolvedEndpoint{Provider: "custom", Model: "mock-gpt", Transport: mockOpenAI.URL + "/v1", KeyOrBin: "sk-test"},
+		"你是顾问", "25乘40是多少？", 0.3, 1024, reg, 3, nil, nil, nil,
+	)
+	if res.Error != "" || !strings.Contains(res.Content, "1000") || len(traces) != 1 || !traces[0].OK {
+		t.Fatalf("native tool loop failed: res=%+v traces=%+v", res, traces)
+	}
+
+	// 3. Full HTTP server tests for /mcp, /api/v1/*, /api/tools/*, auth, recursion guard
+	st, err := server.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UpdateSettings(map[string]any{"force_demo_mode": true}, nil)
+	ts := httptest.NewServer(server.NewAppServer(st, agoracouncil.EmbeddedStatic, agoracouncil.EmbeddedBridgeScript))
+	defer ts.Close()
+
+	// GET /mcp
+	rInfo, err := http.Get(ts.URL + "/mcp")
+	if err != nil || rInfo.StatusCode != 200 {
+		t.Fatalf("GET /mcp failed: %v", err)
+	}
+	var info map[string]any
+	_ = json.NewDecoder(rInfo.Body).Decode(&info)
+	rInfo.Body.Close()
+	if info["transport"] != "streamable-http" {
+		t.Fatalf("unexpected /mcp info: %+v", info)
+	}
+
+	// POST /mcp tools/call agora_consult with enable_tools=true
+	mcpReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name": "agora_consult",
+			"arguments": map[string]any{
+				"question": "30万预算分2年怎么理财？", "enable_tools": true, "output_format": "json",
+			},
+		},
+	})
+	rMCP, err := http.Post(ts.URL+"/mcp", "application/json", bytes.NewReader(mcpReq))
+	if err != nil || rMCP.StatusCode != 200 {
+		t.Fatalf("POST /mcp failed: %v", err)
+	}
+	var mcpResp map[string]any
+	_ = json.NewDecoder(rMCP.Body).Decode(&mcpResp)
+	rMCP.Body.Close()
+	resObj, _ := mcpResp["result"].(map[string]any)
+	contentArr, _ := resObj["content"].([]any)
+	if len(contentArr) == 0 {
+		t.Fatalf("empty MCP content: %+v", mcpResp)
+	}
+	var verdict map[string]any
+	_ = json.Unmarshal([]byte(contentArr[0].(map[string]any)["text"].(string)), &verdict)
+	if !strings.HasPrefix(verdict["session_id"].(string), "dec_") {
+		t.Fatalf("expected session_id, got %+v", verdict)
+	}
+	if ev, _ := verdict["tool_evidence"].([]any); len(ev) == 0 {
+		t.Fatalf("expected demo tool_evidence populated in verdict")
+	}
+
+	// POST /api/v1/consult + Recursion Guard
+	v1Body, _ := json.Marshal(map[string]any{"question": "Go 还是 Rust？", "enable_tools": true})
+	rV1, err := http.Post(ts.URL+"/api/v1/consult", "application/json", bytes.NewReader(v1Body))
+	if err != nil || rV1.StatusCode != 200 {
+		t.Fatalf("POST /api/v1/consult failed: %v", err)
+	}
+	rV1.Body.Close()
+
+	recReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/consult", bytes.NewReader(v1Body))
+	recReq.Header.Set("Content-Type", "application/json")
+	recReq.Header.Set(server.DepthHTTPHeader, "1")
+	rRec, err := http.DefaultClient.Do(recReq)
+	if err != nil || rRec.StatusCode != 400 {
+		t.Fatalf("expected recursion guard 400, got %v", rRec)
+	}
+	rRec.Body.Close()
+
+	// Bearer Token Auth protection
+	st.UpdateSettings(map[string]any{"external_api_token": "agk_go_secret"}, nil)
+	rUnauth, _ := http.Post(ts.URL+"/api/v1/consult", "application/json", bytes.NewReader(v1Body))
+	if rUnauth.StatusCode != 401 {
+		t.Fatalf("expected 401 without bearer token, got %d", rUnauth.StatusCode)
+	}
+	rUnauth.Body.Close()
+
+	authReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)))
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("Authorization", "Bearer agk_go_secret")
+	rAuthOK, err := http.DefaultClient.Do(authReq)
+	if err != nil || rAuthOK.StatusCode != 200 {
+		t.Fatalf("expected 200 with bearer token, got %v", rAuthOK)
+	}
+	rAuthOK.Body.Close()
+
+	// Schema & Skill endpoints
+	rSch, _ := http.Get(ts.URL + "/api/v1/tools/schema")
+	if rSch.StatusCode != 200 {
+		t.Fatalf("expected 200 for /api/v1/tools/schema, got %d", rSch.StatusCode)
+	}
+	rSch.Body.Close()
+	rSkill, _ := http.Get(ts.URL + "/api/v1/integrations/skill.md")
+	skillBytes, _ := io.ReadAll(rSkill.Body)
+	rSkill.Body.Close()
+	if rSkill.StatusCode != 200 || !strings.Contains(string(skillBytes), "agora-council") {
+		t.Fatalf("unexpected skill.md response")
+	}
+}
+

@@ -64,9 +64,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>local.agora.council</string>
   <key>CFBundleVersion</key>
-  <string>2.6.1</string>
+  <string>2.7.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.6.1</string>
+  <string>2.7.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>

@@ -75,6 +75,12 @@ export const ICONS = {
   arrowRight: "M5 12h14m-6-6l6 6-6 6",
   // 警示 (Warning Triangle)
   warn: "M12 4l9 16H3L12 4zm0 6v4m0 3h.01",
+  // 工具查证 (Bronze Caliper / Wrench)
+  wrench: "M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 2.3-2.3z",
+  // 外部接入 / MCP 枢纽 (Socket & Conduit)
+  plug: "M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8zm6 9v4",
+  // 联网检索 (Globe Meridian)
+  globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm-8.5 9h17M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9s1.3-6.3 3.8-9z",
 };
 
 export function iconSvg(name, size = 15, extraClass = "") {

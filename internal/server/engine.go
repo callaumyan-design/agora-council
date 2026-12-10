@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -450,6 +451,129 @@ func executeTurn(
 	return res
 }
 
+var demoNumHintRe = regexp.MustCompile(`\d+(?:\.\d+)?`)
+
+func executeTurnWithTools(
+	ctx context.Context,
+	ep ResolvedEndpoint,
+	seatID, seatName, phaseLabel, phaseKey string,
+	sysPrompt, usrPrompt string,
+	temp float64,
+	maxTokens int,
+	demoFn func() string,
+	emit func(map[string]any),
+	onChunk func(string),
+	staggerIdx int,
+	bridge *BridgeHub,
+	relay *ManualRelayBroker,
+	reg *ToolRegistry,
+	maxToolSteps int,
+	questionHint string,
+) LLMResult {
+	if reg == nil || len(reg.List()) == 0 {
+		return executeTurn(ctx, ep, seatID, seatName, phaseLabel, sysPrompt, usrPrompt, temp, maxTokens, demoFn, emit, onChunk, staggerIdx, bridge, relay)
+	}
+
+	forwardToolEv := func(kind string, tr ToolTrace) {
+		pkt := map[string]any{
+			"type":      kind,
+			"phase":     firstNonEmpty(phaseKey, phaseLabel),
+			"seat_id":   seatID,
+			"seat_name": seatName,
+			"call_id":   tr.CallID,
+			"tool_name": tr.ToolName,
+			"arguments": tr.Arguments,
+		}
+		if kind == "tool_result" {
+			pkt["ok"] = tr.OK
+			pkt["output"] = tr.Output
+			pkt["latency_ms"] = tr.LatencyMs
+		}
+		emit(pkt)
+	}
+
+	if ep.Provider == "demo" {
+		t0 := time.Now()
+		var demoTraces []ToolTrace
+		evidenceNote := ""
+		if phaseKey == "propose" && staggerIdx < 2 {
+			tName := ""
+			tArgs := map[string]any{}
+			if staggerIdx == 0 {
+				if _, ok := reg.Specs["calculate"]; ok {
+					nums := demoNumHintRe.FindAllString(questionHint, 2)
+					if len(nums) >= 2 {
+						tName = "calculate"
+						tArgs = map[string]any{"expression": nums[0] + " * " + nums[1]}
+					} else if _, okT := reg.Specs["current_time"]; okT {
+						tName = "current_time"
+						tArgs = map[string]any{"utc_offset_hours": 8.0}
+					} else {
+						tName = "calculate"
+						tArgs = map[string]any{"expression": "compound(100, 0.08, 3)"}
+					}
+				} else if _, okT := reg.Specs["current_time"]; okT {
+					tName = "current_time"
+					tArgs = map[string]any{"utc_offset_hours": 8.0}
+				}
+			} else if staggerIdx == 1 {
+				if _, okQ := reg.Specs["query_past_decisions"]; okQ {
+					tName = "query_past_decisions"
+					tArgs = map[string]any{"query": truncateRunes(questionHint, 12), "limit": 3.0}
+				}
+			}
+			if tName != "" {
+				cid := fmt.Sprintf("demo_%s_0", seatID)
+				forwardToolEv("tool_call", ToolTrace{CallID: cid, ToolName: tName, Arguments: tArgs})
+				tr := reg.Execute(ctx, tName, tArgs)
+				tr.CallID = cid
+				tr.Phase = phaseKey
+				tr.SeatID = seatID
+				tr.SeatName = seatName
+				demoTraces = append(demoTraces, tr)
+				forwardToolEv("tool_result", tr)
+				lines := strings.Split(strings.TrimSpace(tr.Output), "\n")
+				if len(lines) > 0 && lines[0] != "" {
+					evidenceNote = fmt.Sprintf("> **工具核验（`%s`）**：%s\n\n", tName, lines[0])
+				}
+			}
+		}
+		txt := evidenceNote + demoFn()
+		time.Sleep(time.Duration(60*staggerIdx) * time.Millisecond)
+		simulateStream(txt, onChunk)
+		return LLMResult{
+			Content:    txt,
+			LatencyMs:  int(time.Since(t0).Milliseconds()),
+			Tokens:     maxInt(1, len(txt)/2),
+			ToolTraces: demoTraces,
+		}
+	}
+
+	if ep.Provider == "manual_relay" {
+		return executeTurn(ctx, ep, seatID, seatName, phaseLabel, sysPrompt, usrPrompt, temp, maxTokens, demoFn, emit, onChunk, staggerIdx, bridge, relay)
+	}
+
+	if ctx.Err() != nil {
+		return LLMResult{Error: ctx.Err().Error()}
+	}
+	res, rawTraces := CallLiveModelWithTools(ctx, ep, sysPrompt, usrPrompt, temp, maxTokens, reg, maxToolSteps, onChunk, forwardToolEv, bridge)
+	for i := range rawTraces {
+		rawTraces[i].Phase = firstNonEmpty(phaseKey, phaseLabel)
+		rawTraces[i].SeatID = seatID
+		rawTraces[i].SeatName = seatName
+	}
+	res.ToolTraces = rawTraces
+	if ctx.Err() != nil {
+		res.Error = ctx.Err().Error()
+		res.Content = ""
+		return res
+	}
+	if res.Error == "" && strings.TrimSpace(res.Content) == "" {
+		res.Error = "模型返回为空，未生成有效内容"
+	}
+	return res
+}
+
 func RunDeliberation(
 	ctx context.Context,
 	req DeliberationRequest,
@@ -620,10 +744,62 @@ func RunDeliberation(
 		return true
 	}
 
+	var toolReg *ToolRegistry
+	var availToolNames []string
+	maxToolSteps := snap.ToolsConfig.MaxSteps
+	if req.MaxToolSteps >= 1 && req.MaxToolSteps <= 6 {
+		maxToolSteps = req.MaxToolSteps
+	}
+	if req.EnableTools != nil && *req.EnableTools && snap.ToolsConfig.Enabled {
+		reg := NewToolRegistry(snap.ToolsConfig, storage)
+		reg.LoadMCPTools(ctx, false)
+		if len(req.AllowedTools) > 0 {
+			reg.FilterAllowed(req.AllowedTools)
+		}
+		if specs := reg.List(); len(specs) > 0 {
+			toolReg = reg
+			for _, sp := range specs {
+				availToolNames = append(availToolNames, sp.Name)
+			}
+		}
+	}
+
+	var toolCallsMu sync.Mutex
+	var sessionToolCalls []ToolTrace
+	appendToolTraces := func(traces []ToolTrace) {
+		if len(traces) == 0 {
+			return
+		}
+		toolCallsMu.Lock()
+		sessionToolCalls = append(sessionToolCalls, traces...)
+		toolCallsMu.Unlock()
+	}
+	verifiedEvidenceBlock := func() string {
+		toolCallsMu.Lock()
+		cp := make([]ToolTrace, len(sessionToolCalls))
+		copy(cp, sessionToolCalls)
+		toolCallsMu.Unlock()
+		var lines []string
+		for _, tc := range cp {
+			if !tc.OK || strings.TrimSpace(tc.Output) == "" {
+				continue
+			}
+			argsB, _ := json.Marshal(tc.Arguments)
+			outS := strings.ReplaceAll(truncateRunes(strings.TrimSpace(tc.Output), 320), "\n", " ")
+			lines = append(lines, fmt.Sprintf("%d. [%s] `%s(%s)` → %s", len(lines)+1, tc.SeatName, tc.ToolName, string(argsB), outS))
+			if len(lines) >= 12 {
+				break
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+
 	safeEmit(map[string]any{
 		"type": "session_init", "session_id": sessionID, "live_mode": anyLive,
 		"mode": req.Mode, "rebuttal_rounds": rebRounds, "phases": phases, "seats": seats,
 		"roles_auto_assigned": rolesAutoAssigned,
+		"tools_enabled":       toolReg != nil,
+		"available_tools":     availToolNames,
 	})
 
 	// Optional fast live coordinator upgrade AFTER session_init so UI responds instantaneously.
@@ -660,10 +836,14 @@ func RunDeliberation(
 	totalCalls := 0
 
 	// PHASE 1: INDEPENDENT PROPOSALS
+	p1Sub := "各位 AI 互不可见、独立作答，避免互相跟风。"
+	if toolReg != nil {
+		p1Sub = fmt.Sprintf("各位 AI 互不可见、独立作答（已装备 %d 项查证工具，可自主检索与验算）。", len(availToolNames))
+	}
 	safeEmit(map[string]any{
 		"type": "phase_start", "phase": "propose",
 		"title":    "阶段一 · 独立发表观点",
-		"subtitle": "各位 AI 互不可见、独立作答，避免互相跟风。",
+		"subtitle": p1Sub,
 	})
 
 	proposalsMap := map[string]map[string]any{}
@@ -681,16 +861,17 @@ func RunDeliberation(
 			if effCtx != "" {
 				usrP += "\n\n【用户的具体背景与限制条件】\n" + effCtx
 			}
-			res := executeTurn(
-				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段一 · 独立观点",
+			res := executeTurnWithTools(
+				ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName, "阶段一 · 独立观点", "propose",
 				sysP, usrP, st.Temperature, 4096,
 				func() string { return GenerateDemoProposal(req.Question, effCtx, st) },
 				safeEmit,
 				func(delta string) {
 					safeEmit(map[string]any{"type": "seat_stream", "phase": "propose", "seat_id": st.SeatID, "delta": delta})
 				},
-				idx, bridge, relay,
+				idx, bridge, relay, toolReg, maxToolSteps, req.Question+" "+effCtx,
 			)
+			appendToolTraces(res.ToolTraces)
 			failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
 			cleaned, reason := StripReasoningBlocks(res.Content)
 			if cleaned == "" {
@@ -701,6 +882,7 @@ func RunDeliberation(
 				"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
 				"content": cleaned, "reasoning": firstNonEmpty(res.Reasoning, reason),
 				"latency_ms": res.LatencyMs, "tokens": res.Tokens, "routed_note": st.RoutedNote,
+				"tool_calls": res.ToolTraces,
 				"failed": failed, "error": res.Error,
 			}
 			p1Mu.Lock()
@@ -732,6 +914,9 @@ func RunDeliberation(
 	}
 	sort.Strings(healthyAliases)
 	sess["proposals"] = proposalsList
+	toolCallsMu.Lock()
+	sess["tool_calls"] = append([]ToolTrace{}, sessionToolCalls...)
+	toolCallsMu.Unlock()
 	syncUsageIntoSession()
 	storage.SaveSession(sess)
 
@@ -956,17 +1141,19 @@ func RunDeliberation(
 						arenaSnap, st.Alias, flaws,
 					)
 
-					res := executeTurn(
+					res := executeTurnWithTools(
 						ctx, endpoints[st.SeatID], st.SeatID, st.DisplayName,
 						fmt.Sprintf("阶段三 · 第 %d 轮交锋", roundIdx),
+						fmt.Sprintf("rebuttal_%d", roundIdx),
 						sysP, usrP, 0.5, 4096,
 						func() string { return GenerateDemoRebuttal(req.Question, effCtx, st, st.Alias, roundIdx) },
 						safeEmit,
 						func(delta string) {
 							safeEmit(map[string]any{"type": "seat_stream", "phase": fmt.Sprintf("rebuttal_%d", roundIdx), "seat_id": st.SeatID, "delta": delta})
 						},
-						idx, bridge, relay,
+						idx, bridge, relay, toolReg, min(2, maxToolSteps), req.Question,
 					)
+					appendToolTraces(res.ToolTraces)
 					failed := res.Error != "" || strings.TrimSpace(res.Content) == ""
 					var tRec map[string]any
 					if failed {
@@ -975,7 +1162,7 @@ func RunDeliberation(
 							"model": st.EffectiveModel, "stance_name": st.StanceName, "alias": st.Alias,
 							"stance_action": "ERROR", "key_rebuttal": "", "concessions": "",
 							"refined_proposal": "", "confidence": 0,
-							"latency_ms": res.LatencyMs, "tokens": res.Tokens,
+							"latency_ms": res.LatencyMs, "tokens": res.Tokens, "tool_calls": res.ToolTraces,
 							"failed": true, "error": res.Error,
 						}
 					} else {
@@ -986,6 +1173,7 @@ func RunDeliberation(
 							"stance_action": parsed.StanceAction, "key_rebuttal": parsed.KeyRebuttal,
 							"concessions": parsed.Concessions, "refined_proposal": parsed.RefinedProposal,
 							"confidence": parsed.Confidence, "latency_ms": res.LatencyMs, "tokens": res.Tokens,
+							"tool_calls": res.ToolTraces,
 							"failed": false, "error": "",
 						}
 					}
@@ -1249,6 +1437,12 @@ func RunDeliberation(
 	if len(voteLines) > 0 {
 		usrBuilder.WriteString("【终局投票理由与提醒】\n" + strings.Join(voteLines, "\n") + "\n\n")
 	}
+	if evTxt := verifiedEvidenceBlock(); evTxt != "" {
+		usrBuilder.WriteString("【讨论期间工具查证得到的客观证据（请在结论中优先采信并引用）】\n" + evTxt + "\n\n")
+	}
+	toolCallsMu.Lock()
+	sess["tool_calls"] = append([]ToolTrace{}, sessionToolCalls...)
+	toolCallsMu.Unlock()
 	if len(failedNotes) > 0 {
 		usrBuilder.WriteString("【注：以下模型本次调用失败未计入】\n" + strings.Join(failedNotes, "\n") + "\n\n")
 	}
