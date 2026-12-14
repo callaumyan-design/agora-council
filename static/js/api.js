@@ -95,6 +95,14 @@ export async function removeSession(sessionId) {
   return res.ok;
 }
 
+export async function skipSessionPhase(sessionId) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/skip-phase`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  return res.json().catch(() => ({ ok: res.ok }));
+}
+
 export async function fetchTokenCostReport(queryStr, force = false) {
   const url = `/api/token-cost/report?${queryStr}${force ? "&force=1" : ""}`;
   const res = await fetch(url, { cache: "no-store" });

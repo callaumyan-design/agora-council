@@ -16,6 +16,7 @@ import {
   pickLocalFile,
   removeSession,
   saveSettings,
+  skipSessionPhase,
   streamSSEPost,
   submitManualRelay,
   testProvider,
@@ -76,8 +77,10 @@ const state = {
 };
 
 const PHASE_LABELS = {
+  assign_roles: "视角分工",
+  fact_check: "会前查证",
   propose: "独立观点",
-  critique: "匿名互评",
+  critique: "留一盲评",
   rebuttal: "回应修正",
   vote: "终局投票",
   synthesize: "综合建议",
@@ -714,6 +717,24 @@ function bindStaticEvents() {
   const stopBtn = el("btn-stop-deliberation");
   if (stopBtn) {
     stopBtn.addEventListener("click", () => stopCurrentLiveDeliberation());
+  }
+
+  const skipBtn = el("btn-skip-stragglers");
+  if (skipBtn) {
+    skipBtn.addEventListener("click", async () => {
+      const sid = state.liveRun?.sessionId;
+      if (!sid) return;
+      skipBtn.disabled = true;
+      try {
+        await skipSessionPhase(sid);
+      } catch {
+        // Ignore transient UI race
+      } finally {
+        setTimeout(() => {
+          if (skipBtn) skipBtn.disabled = false;
+        }, 1200);
+      }
+    });
   }
 
   // Deliberation phase inspector tabs
@@ -1505,8 +1526,8 @@ function computeLiveProgress(run) {
 
   const isFast = run.mode === "fast_council";
   const ranges = isFast
-    ? { assign_roles: [0, 8], propose: [8, 48], critique: [48, 80], synthesize: [80, 98] }
-    : { assign_roles: [0, 6], propose: [6, 32], critique: [32, 54], rebuttal: [54, 76], vote: [76, 89], synthesize: [89, 98] };
+    ? { assign_roles: [0, 6], fact_check: [6, 13], propose: [13, 50], critique: [50, 80], synthesize: [80, 98] }
+    : { assign_roles: [0, 5], fact_check: [5, 11], propose: [11, 34], critique: [34, 55], rebuttal: [55, 76], vote: [76, 89], synthesize: [89, 98] };
 
   const phase = run.currentPhase || "assign_roles";
   const [start, end] = ranges[phase] || [0, 10];
@@ -1631,13 +1652,23 @@ function syncLiveNavigationUI() {
     }
   }
 
-  // Topbar stop button: visible whenever active
+  // Topbar stop & skip-stragglers buttons
   const stopBtn = el("btn-stop-deliberation");
   if (stopBtn) {
     stopBtn.hidden = !active;
     if (!active) {
       stopBtn.disabled = false;
       stopBtn.innerHTML = `${iconSvg("octagonStop", 14)}<span>停止讨论</span>`;
+    }
+  }
+  const skipBtn = el("btn-skip-stragglers");
+  if (skipBtn) {
+    const pp = active ? run?.phaseProgress : null;
+    const canShowSkip = Boolean(active && run?.sessionId && pp?.can_skip && (pp.pending_seats?.length || 0) > 0);
+    skipBtn.hidden = !canShowSkip;
+    if (canShowSkip) {
+      const lbl = el("btn-skip-stragglers-label");
+      if (lbl) lbl.textContent = `跳过慢席 (${pp.pending_seats.length}未完)`;
     }
   }
 
@@ -2180,8 +2211,9 @@ function handleStreamEvent(evt) {
     case "phase_start": {
       run.currentPhase = evt.phase;
       run.phaseEnteredAtMs = performance.now();
-      if (evt.phase === "assign_roles") {
-        run.statusText = evt.subtitle || "正在根据你的具体问题，为每位参会 AI 分配互不重叠的分析角度…";
+      run.phaseProgress = null;
+      if (evt.phase === "assign_roles" || evt.phase === "fact_check") {
+        run.statusText = evt.subtitle || "正在准备议事背景与分析视角…";
         run.statusWarn = false;
       } else {
         run.statusText = `${evt.title || PHASE_LABELS[evt.phase] || evt.phase}：${evt.subtitle || "正在进行中…"}`;
@@ -2209,7 +2241,7 @@ function handleStreamEvent(evt) {
           label: prog.label,
           elapsedText: `${run.elapsedSec.toFixed(1)}s`,
           phases: run.phases,
-          currentPhase: evt.phase === "assign_roles" ? run.phases[0] : evt.phase,
+          currentPhase: (evt.phase === "assign_roles" || evt.phase === "fact_check") ? run.phases[0] : evt.phase,
           stateKind: prog.stateKind,
         });
         setPhaseStatusNote(run.statusText, run.statusWarn);
@@ -2470,6 +2502,31 @@ function handleStreamEvent(evt) {
       return;
     }
 
+    case "phase_progress": {
+      run.phaseProgress = evt;
+      syncLiveNavigationUI();
+      return;
+    }
+
+    case "straggler_warning": {
+      const slowNames = (evt.pending_seats || []).map((s) => s.display_name).join("、");
+      run.statusText = `⏳ 慢席保护：${slowNames || "部分席位"} 响应较慢，将在 ${evt.grace_seconds || 45}s 后自动跳过，也可点右上角「跳过慢席」立即继续。`;
+      run.statusWarn = true;
+      if (live) setPhaseStatusNote(run.statusText, true);
+      syncLiveNavigationUI();
+      return;
+    }
+
+    case "phase_stragglers_skipped": {
+      const skippedNames = (evt.skipped_seats || []).map((s) => s.display_name).join("、");
+      run.phaseProgress = null;
+      run.statusText = `已跳过慢席（${skippedNames || "慢速席位"}），正在进入下一阶段…`;
+      run.statusWarn = false;
+      if (live) setPhaseStatusNote(run.statusText, false);
+      syncLiveNavigationUI();
+      return;
+    }
+
     case "session_complete": {
       run.done = true;
       run.active = false;
@@ -2515,7 +2572,8 @@ function handleStreamEvent(evt) {
 
 function renderTelemetryPanels(scoreboard, badgeText) {
   el("telemetry-section").hidden = false;
-  el("scoreboard-stage-badge").textContent = badgeText;
+  const blindTag = scoreboard?.blind_mode === "leave_one_out" ? `${badgeText} · 留一盲评` : badgeText;
+  el("scoreboard-stage-badge").textContent = blindTag;
   el("consensus-status-badge").textContent = `${scoreboard.consensus_index}%`;
   el("borda-leaderboard").innerHTML = renderBordaLeaderboard(scoreboard);
   el("convergence-chart-box").innerHTML = renderConvergenceSVG(state.convergenceCurve, scoreboard);

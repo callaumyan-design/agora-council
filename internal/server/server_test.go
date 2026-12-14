@@ -543,3 +543,56 @@ func TestBidirectionalToolsAndInboundMCP(t *testing.T) {
 	}
 }
 
+func TestLeaveOneOutScoringAndSkipPhaseRoute(t *testing.T) {
+	aliases := []string{"Alpha", "Beta", "Gamma"}
+	meta := map[string]server.SeatConfig{
+		"Alpha": {SeatID: "s1", DisplayName: "ModelA"},
+		"Beta":  {SeatID: "s2", DisplayName: "ModelB"},
+		"Gamma": {SeatID: "s3", DisplayName: "ModelC"},
+	}
+	// Every model self-ranks #1 and self-scores 10/10; external consensus is Beta > Alpha > Gamma
+	rankings := [][]string{
+		{"Alpha", "Beta", "Gamma"},
+		{"Beta", "Alpha", "Gamma"},
+		{"Gamma", "Beta", "Alpha"},
+	}
+	cmaps := []map[string]server.CriteriaScores{
+		{
+			"Alpha": {Logic: 10, Feasibility: 10, RiskControl: 10, Insight: 10},
+			"Beta":  {Logic: 9, Feasibility: 9, RiskControl: 9, Insight: 9},
+			"Gamma": {Logic: 6, Feasibility: 6, RiskControl: 6, Insight: 6},
+		},
+		{
+			"Alpha": {Logic: 8, Feasibility: 8, RiskControl: 8, Insight: 8},
+			"Beta":  {Logic: 10, Feasibility: 10, RiskControl: 10, Insight: 10},
+			"Gamma": {Logic: 6, Feasibility: 6, RiskControl: 6, Insight: 6},
+		},
+		{
+			"Alpha": {Logic: 8, Feasibility: 8, RiskControl: 8, Insight: 8},
+			"Beta":  {Logic: 9, Feasibility: 9, RiskControl: 9, Insight: 9},
+			"Gamma": {Logic: 10, Feasibility: 10, RiskControl: 10, Insight: 10},
+		},
+	}
+	sb := server.ComputeConsensusScoreboardWithOptions(aliases, meta, rankings, cmaps, []string{"Alpha", "Beta", "Gamma"}, true)
+	if sb.BlindMode != "leave_one_out" || sb.KendallsW != 1.0 || sb.ConsensusIndex != 100 {
+		t.Fatalf("expected LOO W=1.0, CI=100, got mode=%s W=%v CI=%d", sb.BlindMode, sb.KendallsW, sb.ConsensusIndex)
+	}
+	if sb.Leaderboard[0].Alias != "Beta" || sb.Leaderboard[0].Criteria.Logic != 9.0 {
+		t.Fatalf("expected Beta #1 with external logic=9.0, got %+v", sb.Leaderboard[0])
+	}
+
+	// Verify POST /api/sessions/{id}/skip-phase responds 409 when idle
+	st, err := server.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server.NewAppServer(st, agoracouncil.EmbeddedStatic, agoracouncil.EmbeddedBridgeScript))
+	defer ts.Close()
+	rSkip, err := http.Post(ts.URL+"/api/sessions/nonexistent/skip-phase", "application/json", nil)
+	if err != nil || rSkip.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for idle skip-phase, got %v", rSkip)
+	}
+	rSkip.Body.Close()
+}
+
+

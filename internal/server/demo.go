@@ -131,22 +131,30 @@ func GenerateDemoPeerReview(seat SeatConfig, reviewerAlias string, allAliases []
 	sum := sha256.Sum256([]byte(seedKey + ":" + seat.SeatID))
 	h := int(binary.BigEndian.Uint32(sum[:4]))
 
+	hasSelf := false
 	var others []string
 	for _, a := range allAliases {
-		if a != reviewerAlias {
+		if a == reviewerAlias {
+			hasSelf = true
+		} else {
 			others = append(others, a)
 		}
 	}
 	if h%3 == 1 && len(others) >= 2 {
 		others[0], others[1] = others[1], others[0]
 	}
-	insertPos := 0
-	if h%2 == 0 && len(others) >= 1 {
-		insertPos = 1
+	var ranking []string
+	if hasSelf {
+		insertPos := 0
+		if h%2 == 0 && len(others) >= 1 {
+			insertPos = 1
+		}
+		ranking = append(ranking, others[:insertPos]...)
+		ranking = append(ranking, reviewerAlias)
+		ranking = append(ranking, others[insertPos:]...)
+	} else {
+		ranking = append(ranking, others...)
 	}
-	ranking := append([]string{}, others[:insertPos]...)
-	ranking = append(ranking, reviewerAlias)
-	ranking = append(ranking, others[insertPos:]...)
 
 	pool := [][2]string{
 		{"抓住了核心目标和长期利弊，方向判断很清楚。", "对前期执行难度和现实门槛估计偏乐观，缺少保底退路。"},

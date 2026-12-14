@@ -678,17 +678,22 @@ func htmlToText(raw string) (string, string) {
 	return title, strings.Join(lines, "\n")
 }
 
-func runWebSearch(ctx context.Context, query string, maxResults int, searxngURL string) (string, error) {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return "", fmt.Errorf("搜索关键词不能为空")
-	}
-	if maxResults < 1 || maxResults > 8 {
-		maxResults = 5
-	}
-	client := &http.Client{Timeout: 15 * time.Second}
-	ua := "Mozilla/5.0 (compatible; AgoraCouncil/2.7)"
+var (
+	siteOpRe    = regexp.MustCompile(`(?i)\bsite:\S+`)
+	queryTrimRe = regexp.MustCompile(`["'“”()（）\[\]【】]`)
+)
 
+func simplifySearchQuery(raw string) string {
+	s := siteOpRe.ReplaceAllString(raw, " ")
+	s = queryTrimRe.ReplaceAllString(s, " ")
+	parts := strings.Fields(s)
+	if len(parts) <= 6 {
+		return strings.Join(parts, " ")
+	}
+	return strings.Join(parts[:6], " ")
+}
+
+func runWebSearchOnce(ctx context.Context, client *http.Client, ua, q string, maxResults int, searxngURL string) (string, bool) {
 	if searxngURL != "" {
 		if err := ValidateOutboundURL(searxngURL, true); err == nil {
 			u := strings.TrimRight(searxngURL, "/") + "/search?format=json&q=" + url.QueryEscape(q)
@@ -712,7 +717,7 @@ func runWebSearch(ctx context.Context, query string, maxResults int, searxngURL 
 							}
 							lines = append(lines, fmt.Sprintf("%d. **%s**\n   URL: %s\n   摘要: %s", i+1, r.Title, r.URL, truncateRunes(r.Content, 260)))
 						}
-						return truncateRunes(strings.Join(lines, "\n"), MaxToolOutputChars), nil
+						return truncateRunes(strings.Join(lines, "\n"), MaxToolOutputChars), true
 					}
 				}
 			}
@@ -762,7 +767,7 @@ func runWebSearch(ctx context.Context, query string, maxResults int, searxngURL 
 	}
 
 	if len(items) == 0 {
-		return fmt.Sprintf("未检索到与「%s」直接匹配的公开网页结果（可能受当前网络环境限制）。", q), nil
+		return "", false
 	}
 	lines := []string{fmt.Sprintf("联网搜索结果（关键词：%s）：", q)}
 	for i, it := range items {
@@ -771,7 +776,30 @@ func runWebSearch(ctx context.Context, query string, maxResults int, searxngURL 
 		}
 		lines = append(lines, fmt.Sprintf("%d. **%s**\n   URL: %s\n   摘要: %s", i+1, it.Title, it.URL, it.Snippet))
 	}
-	return truncateRunes(strings.Join(lines, "\n"), MaxToolOutputChars), nil
+	return truncateRunes(strings.Join(lines, "\n"), MaxToolOutputChars), true
+}
+
+func runWebSearch(ctx context.Context, query string, maxResults int, searxngURL string) (string, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return "", fmt.Errorf("搜索关键词不能为空")
+	}
+	if maxResults < 1 || maxResults > 8 {
+		maxResults = 5
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	ua := "Mozilla/5.0 (compatible; AgoraCouncil/2.7)"
+
+	if out, ok := runWebSearchOnce(ctx, client, ua, q, maxResults, searxngURL); ok {
+		return out, nil
+	}
+	simplified := simplifySearchQuery(q)
+	if simplified != "" && !strings.EqualFold(simplified, q) {
+		if out, ok := runWebSearchOnce(ctx, client, ua, simplified, maxResults, searxngURL); ok {
+			return truncateRunes(fmt.Sprintf("（原词“%s”无命中，已自动精简为“%s”重试）\n%s", q, simplified, out), MaxToolOutputChars), nil
+		}
+	}
+	return fmt.Sprintf("未检索到与「%s」直接匹配的公开网页结果（可能受当前网络环境限制）。", q), nil
 }
 
 func runFetchURL(ctx context.Context, rawURL string, maxChars int) (string, error) {

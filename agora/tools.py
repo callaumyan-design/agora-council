@@ -64,7 +64,7 @@ BUILTIN_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "web_search": {
         "name": "web_search",
         "title": "联网搜索",
-        "description": "检索互联网公开信息，返回相关网页标题、链接与摘要，用于核实最新数据、政策、市场行情与事实依据。",
+        "description": "检索互联网公开信息，返回相关网页标题、链接与摘要，用于核实最新数据、政策、市场行情与事实依据。关键词请保持精短（3–6 个核心词，勿堆砌长句或过严的 site: 限定）。",
         "category": "builtin",
         "parameters": {
             "type": "object",
@@ -408,6 +408,104 @@ def _html_to_text(raw_html: str) -> Tuple[str, str]:
     return title, text
 
 
+def _simplify_search_query(raw: str) -> str:
+    cleaned = re.sub(r"\bsite:\S+", " ", raw or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r'["\'“”()（）\[\]【】]', " ", cleaned)
+    parts = [p for p in cleaned.split() if p]
+    if len(parts) <= 6:
+        return " ".join(parts)
+    return " ".join(parts[:6])
+
+
+async def _run_web_search_once(client: httpx.AsyncClient, q: str, limit: int, searxng_url: str) -> Tuple[List[Dict[str, str]], str]:
+    # 1. Optional user-configured SearXNG instance
+    if searxng_url:
+        ok, _ = validate_outbound_url(searxng_url, allow_private=True)
+        if ok:
+            try:
+                resp = await client.get(
+                    f"{searxng_url.rstrip('/')}/search",
+                    params={"q": q, "format": "json"},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    rows = (data.get("results") or [])[:limit]
+                    if rows:
+                        lines = [f"搜索结果（SearXNG · {q}）："]
+                        for i, r in enumerate(rows, 1):
+                            lines.append(
+                                f"{i}. **{r.get('title', '')}**\n   URL: {r.get('url', '')}\n   摘要: {str(r.get('content', ''))[:260]}"
+                            )
+                        return rows, "\n".join(lines)
+            except Exception:
+                pass
+
+    # 2. DuckDuckGo HTML endpoint (zero-key)
+    results: List[Dict[str, str]] = []
+    try:
+        resp = await client.get("https://html.duckduckgo.com/html/", params={"q": q})
+        if resp.status_code == 200 and resp.text:
+            link_matches = re.findall(
+                r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                resp.text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            snip_matches = re.findall(
+                r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>',
+                resp.text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            for idx, (href, raw_title) in enumerate(link_matches[:limit]):
+                title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                snip = (
+                    html.unescape(re.sub(r"<[^>]+>", "", snip_matches[idx])).strip()
+                    if idx < len(snip_matches)
+                    else ""
+                )
+                if title:
+                    results.append({"title": title, "url": html.unescape(href), "snippet": snip[:280]})
+    except Exception:
+        pass
+
+    # 3. Fallback: DuckDuckGo Instant Answer API
+    if not results:
+        try:
+            resp = await client.get(
+                "https://api.duckduckgo.com/",
+                params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("AbstractText"):
+                    results.append(
+                        {
+                            "title": data.get("Heading") or q,
+                            "url": data.get("AbstractURL") or "",
+                            "snippet": str(data.get("AbstractText"))[:400],
+                        }
+                    )
+                for topic in (data.get("RelatedTopics") or [])[:limit]:
+                    if isinstance(topic, dict) and topic.get("Text"):
+                        results.append(
+                            {
+                                "title": str(topic.get("Text"))[:80],
+                                "url": str(topic.get("FirstURL") or ""),
+                                "snippet": str(topic.get("Text"))[:260],
+                            }
+                        )
+                    if len(results) >= limit:
+                        break
+        except Exception:
+            pass
+
+    if not results:
+        return [], ""
+    lines = [f"联网搜索结果（关键词：{q}）："]
+    for i, item in enumerate(results[:limit], 1):
+        lines.append(f"{i}. **{item['title']}**\n   URL: {item['url']}\n   摘要: {item['snippet']}")
+    return results, "\n".join(lines)[:MAX_TOOL_OUTPUT_CHARS]
+
+
 async def _run_web_search(query: str, max_results: int = 5, searxng_url: str = "") -> str:
     q = (query or "").strip()
     if not q:
@@ -420,93 +518,16 @@ async def _run_web_search(query: str, max_results: int = 5, searxng_url: str = "
     }
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-        # 1. Optional user-configured SearXNG instance
-        if searxng_url:
-            ok, reason = validate_outbound_url(searxng_url, allow_private=True)
-            if ok:
-                try:
-                    resp = await client.get(
-                        f"{searxng_url.rstrip('/')}/search",
-                        params={"q": q, "format": "json"},
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        rows = (data.get("results") or [])[:limit]
-                        if rows:
-                            lines = [f"搜索结果（SearXNG · {q}）："]
-                            for i, r in enumerate(rows, 1):
-                                lines.append(
-                                    f"{i}. **{r.get('title', '')}**\n   URL: {r.get('url', '')}\n   摘要: {str(r.get('content', ''))[:260]}"
-                                )
-                            return "\n".join(lines)
-                except Exception:
-                    pass
+        rows, text = await _run_web_search_once(client, q, limit, searxng_url)
+        if rows:
+            return text
+        simplified = _simplify_search_query(q)
+        if simplified and simplified.lower() != q.lower():
+            rows2, text2 = await _run_web_search_once(client, simplified, limit, searxng_url)
+            if rows2:
+                return f"（原词“{q}”无命中，已自动精简为“{simplified}”重试）\n{text2}"[:MAX_TOOL_OUTPUT_CHARS]
 
-        # 2. DuckDuckGo HTML endpoint (zero-key)
-        results: List[Dict[str, str]] = []
-        try:
-            resp = await client.get("https://html.duckduckgo.com/html/", params={"q": q})
-            if resp.status_code == 200 and resp.text:
-                link_matches = re.findall(
-                    r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-                    resp.text,
-                    flags=re.IGNORECASE | re.DOTALL,
-                )
-                snip_matches = re.findall(
-                    r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>',
-                    resp.text,
-                    flags=re.IGNORECASE | re.DOTALL,
-                )
-                for idx, (href, raw_title) in enumerate(link_matches[:limit]):
-                    title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-                    snip = (
-                        html.unescape(re.sub(r"<[^>]+>", "", snip_matches[idx])).strip()
-                        if idx < len(snip_matches)
-                        else ""
-                    )
-                    if title:
-                        results.append({"title": title, "url": html.unescape(href), "snippet": snip[:280]})
-        except Exception:
-            pass
-
-        # 3. Fallback: DuckDuckGo Instant Answer API
-        if not results:
-            try:
-                resp = await client.get(
-                    "https://api.duckduckgo.com/",
-                    params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get("AbstractText"):
-                        results.append(
-                            {
-                                "title": data.get("Heading") or q,
-                                "url": data.get("AbstractURL") or "",
-                                "snippet": str(data.get("AbstractText"))[:400],
-                            }
-                        )
-                    for topic in (data.get("RelatedTopics") or [])[:limit]:
-                        if isinstance(topic, dict) and topic.get("Text"):
-                            results.append(
-                                {
-                                    "title": str(topic.get("Text"))[:80],
-                                    "url": str(topic.get("FirstURL") or ""),
-                                    "snippet": str(topic.get("Text"))[:260],
-                                }
-                            )
-                        if len(results) >= limit:
-                            break
-            except Exception:
-                pass
-
-    if not results:
-        return f"未检索到与「{q}」直接匹配的公开网页结果（可能受当前网络环境限制或关键词过于冷门）。"
-
-    lines = [f"联网搜索结果（关键词：{q}）："]
-    for i, item in enumerate(results[:limit], 1):
-        lines.append(f"{i}. **{item['title']}**\n   URL: {item['url']}\n   摘要: {item['snippet']}")
-    return "\n".join(lines)[:MAX_TOOL_OUTPUT_CHARS]
+    return f"未检索到与「{q}」直接匹配的公开网页结果（可能受当前网络环境限制或关键词过于冷门）。"
 
 
 async def _run_fetch_url(url: str, max_chars: int = 4500) -> str:

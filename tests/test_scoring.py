@@ -78,3 +78,42 @@ def test_extract_topic_and_options_chinese_clauses():
     assert opt_b == "坚持公有云标准化 PLG 订阅"
     assert dom == "tech" or dom == "business"
 
+
+def test_leave_one_out_strips_self_votes_and_recovers_kendalls_w():
+    aliases = ["Alpha", "Beta", "Gamma"]
+    meta = {a: {"seat_id": a, "display_name": a, "model": "m", "stance_name": "s"} for a in aliases}
+    # Every model puts itself #1 and gives itself 10/10, while agreeing externally on Beta > Alpha > Gamma
+    rankings = [
+        ["Alpha", "Beta", "Gamma"],
+        ["Beta", "Alpha", "Gamma"],
+        ["Gamma", "Beta", "Alpha"],
+    ]
+    cmaps = [
+        {
+            "Alpha": CriteriaScores(logic=10, feasibility=10, risk_control=10, insight=10),
+            "Beta": CriteriaScores(logic=9, feasibility=9, risk_control=9, insight=9),
+            "Gamma": CriteriaScores(logic=6, feasibility=6, risk_control=6, insight=6),
+        },
+        {
+            "Alpha": CriteriaScores(logic=8, feasibility=8, risk_control=8, insight=8),
+            "Beta": CriteriaScores(logic=10, feasibility=10, risk_control=10, insight=10),
+            "Gamma": CriteriaScores(logic=6, feasibility=6, risk_control=6, insight=6),
+        },
+        {
+            "Alpha": CriteriaScores(logic=8, feasibility=8, risk_control=8, insight=8),
+            "Beta": CriteriaScores(logic=9, feasibility=9, risk_control=9, insight=9),
+            "Gamma": CriteriaScores(logic=10, feasibility=10, risk_control=10, insight=10),
+        },
+    ]
+    sb = compute_consensus_scoreboard(
+        aliases, meta, rankings, cmaps, voter_aliases=["Alpha", "Beta", "Gamma"], exclude_self=True
+    )
+    assert sb["blind_mode"] == "leave_one_out"
+    assert sb["kendalls_w"] == 1.0
+    assert sb["consensus_index"] == 100
+    assert sb["leaderboard"][0]["alias"] == "Beta"
+    assert sb["leaderboard"][0]["criteria"]["logic"] == 9.0
+    assert sb["leaderboard"][2]["alias"] == "Gamma"
+    assert sb["leaderboard"][2]["criteria"]["logic"] == 6.0
+
+

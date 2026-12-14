@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .bridge_hub import LocalBridgeHub, ManualRelayBroker
-from .engine import run_deliberation_stream
+from .engine import run_deliberation_stream, skip_active_phase_stragglers
 from .local_cli import detect_local_subscription_clis, run_subscription_cli
 from .mcp_server import (
     MCP_TOOLS,
@@ -590,6 +590,15 @@ def create_app(db_path: Optional[Path] = None) -> FastAPI:
             _sse_wrap(gen),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/sessions/{session_id}/skip-phase")
+    async def skip_session_phase(session_id: str) -> Response:
+        res = skip_active_phase_stragglers(session_id)
+        return Response(
+            content=json.dumps(res, ensure_ascii=False),
+            status_code=200 if res.get("ok") else 409,
+            media_type="application/json; charset=utf-8",
         )
 
     @app.post("/api/sessions/{session_id}/followup/stream")

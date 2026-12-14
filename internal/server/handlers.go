@@ -570,6 +570,20 @@ func (a *AppServer) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 
 func (a *AppServer) handleSessionDetailOrAction(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
+	if strings.HasSuffix(rest, "/skip-phase") {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		sid := strings.TrimSuffix(rest, "/skip-phase")
+		res := SkipActivePhaseStragglers(sid)
+		code := http.StatusConflict
+		if ok, _ := res["ok"].(bool); ok {
+			code = http.StatusOK
+		}
+		writeJSON(w, code, res)
+		return
+	}
 	if strings.HasSuffix(rest, "/followup/stream") {
 		sid := strings.TrimSuffix(rest, "/followup/stream")
 		prior := a.Storage.GetSession(sid)

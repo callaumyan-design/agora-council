@@ -364,17 +364,18 @@ func ParseFinalVoteOutput(rawText string, validAliases []string) ParsedVote {
 }
 
 type LeaderboardRow struct {
-	Alias           string         `json:"alias"`
-	SeatID          string         `json:"seat_id"`
-	DisplayName     string         `json:"display_name"`
-	Model           string         `json:"model"`
-	StanceName      string         `json:"stance_name"`
-	BordaPoints     int            `json:"borda_points"`
-	BordaNormalized float64        `json:"borda_normalized"`
-	AverageRank     float64        `json:"average_rank"`
-	FirstPlaceVotes int            `json:"first_place_votes"`
-	Criteria        CriteriaScores `json:"criteria"`
-	CompositeScore  float64        `json:"composite_score"`
+	Alias               string         `json:"alias"`
+	SeatID              string         `json:"seat_id"`
+	DisplayName         string         `json:"display_name"`
+	Model               string         `json:"model"`
+	StanceName          string         `json:"stance_name"`
+	BordaPoints         int            `json:"borda_points"`
+	BordaNormalized     float64        `json:"borda_normalized"`
+	AverageRank         float64        `json:"average_rank"`
+	FirstPlaceVotes     int            `json:"first_place_votes"`
+	ExternalReviewCount int            `json:"external_review_count,omitempty"`
+	Criteria            CriteriaScores `json:"criteria"`
+	CompositeScore      float64        `json:"composite_score"`
 }
 
 type Scoreboard struct {
@@ -383,6 +384,7 @@ type Scoreboard struct {
 	ConsensusIndex int              `json:"consensus_index"`
 	ConsensusLabel string           `json:"consensus_label"`
 	VoterCount     int              `json:"voter_count"`
+	BlindMode      string           `json:"blind_mode,omitempty"`
 }
 
 func ComputeConsensusScoreboard(
@@ -391,56 +393,131 @@ func ComputeConsensusScoreboard(
 	rankings [][]string,
 	criteriaMaps []map[string]CriteriaScores,
 ) Scoreboard {
+	return ComputeConsensusScoreboardWithOptions(aliases, aliasToSeat, rankings, criteriaMaps, nil, false)
+}
+
+func ComputeConsensusScoreboardWithOptions(
+	aliases []string,
+	aliasToSeat map[string]SeatConfig,
+	rankings [][]string,
+	criteriaMaps []map[string]CriteriaScores,
+	voterAliases []string,
+	excludeSelf bool,
+) Scoreboard {
 	n := len(aliases)
 	m := len(rankings)
 	if n == 0 {
-		return Scoreboard{Leaderboard: []LeaderboardRow{}, ConsensusLabel: "无数据"}
+		return Scoreboard{Leaderboard: []LeaderboardRow{}, ConsensusLabel: "无数据", BlindMode: "full"}
 	}
 
+	doExcludeSelf := excludeSelf && len(voterAliases) > 0 && n >= 2
 	borda := map[string]int{}
+	normBordaSums := map[string]float64{}
 	rankSums := map[string]float64{}
+	rankCounts := map[string]int{}
 	firstVotes := map[string]int{}
-	for _, rList := range rankings {
-		norm := NormalizeRanking(rList, aliases)
+	firstEligible := map[string]int{}
+	usedPartial := false
+
+	for bIdx, rList := range rankings {
+		selfAlias := ""
+		if doExcludeSelf && bIdx < len(voterAliases) {
+			selfAlias = voterAliases[bIdx]
+		}
+		var eligible []string
+		if selfAlias != "" {
+			for _, a := range aliases {
+				if a != selfAlias {
+					eligible = append(eligible, a)
+				}
+			}
+		} else {
+			eligible = aliases
+		}
+		if len(eligible) == 0 {
+			continue
+		}
+		if len(eligible) < n {
+			usedPartial = true
+		}
+		k := len(eligible)
+		norm := NormalizeRanking(rList, eligible)
 		for idx, a := range norm {
 			rankSums[a] += float64(idx + 1)
-			borda[a] += n - idx
-			if idx == 0 {
-				firstVotes[a]++
+			rankCounts[a]++
+			borda[a] += k - idx
+			if k > 1 {
+				normBordaSums[a] += float64(k-1-idx) / float64(k-1)
+			} else {
+				normBordaSums[a] += 0.5
+			}
+			if k >= 2 {
+				firstEligible[a]++
+				if idx == 0 {
+					firstVotes[a]++
+				}
 			}
 		}
 	}
 
 	kendallsW := 1.0
 	if m >= 2 && n >= 2 {
-		rBar := float64(m) * float64(n+1) / 2.0
-		sVal := 0.0
-		for _, a := range aliases {
-			diff := rankSums[a] - rBar
-			sVal += diff * diff
-		}
-		denom := float64(m*m) * float64(n*n*n-n)
-		if denom > 0 {
-			kendallsW = math.Max(0, math.Min(1, (12.0*sVal)/denom))
-			kendallsW = math.Round(kendallsW*1000) / 1000
+		if !usedPartial {
+			rBar := float64(m) * float64(n+1) / 2.0
+			sVal := 0.0
+			for _, a := range aliases {
+				diff := rankSums[a] - rBar
+				sVal += diff * diff
+			}
+			denom := float64(m*m) * float64(n*n*n-n)
+			if denom > 0 {
+				kendallsW = math.Max(0, math.Min(1, (12.0*sVal)/denom))
+				kendallsW = math.Round(kendallsW*1000) / 1000
+			}
+		} else if n >= 3 {
+			meanRanks := make([]float64, n)
+			grandMean := 0.0
+			for i, a := range aliases {
+				if rankCounts[a] > 0 {
+					meanRanks[i] = rankSums[a] / float64(rankCounts[a])
+				} else {
+					meanRanks[i] = float64(n) / 2.0
+				}
+				grandMean += meanRanks[i]
+			}
+			grandMean /= float64(n)
+			sVal := 0.0
+			for _, r := range meanRanks {
+				d := r - grandMean
+				sVal += d * d
+			}
+			sMax := float64(n*(n+1)*(n-2)*(n-2)) / float64(12*(n-1))
+			if sMax > 0 {
+				kendallsW = math.Max(0, math.Min(1, sVal/sMax))
+				kendallsW = math.Round(kendallsW*1000) / 1000
+			}
+		} else {
+			kendallsW = 0.5
 		}
 	}
-
-	maxBorda := maxInt(1, m*n)
-	minBorda := m
 
 	rows := make([]LeaderboardRow, 0, n)
 	for _, a := range aliases {
 		seat := aliasToSeat[a]
-		avgRank := math.Round((rankSums[a]/float64(maxInt(1, m)))*100) / 100
-		bordaNorm := 100.0
-		if maxBorda > minBorda {
-			bordaNorm = math.Round((float64(borda[a]-minBorda)/float64(maxBorda-minBorda))*1000) / 10
+		rc := rankCounts[a]
+		avgRank := float64(n)
+		bordaNorm := 50.0
+		if rc > 0 {
+			avgRank = math.Round((rankSums[a]/float64(rc))*100) / 100
+			bordaNorm = math.Round((normBordaSums[a]/float64(rc))*1000) / 10
 		}
 
 		var sumL, sumF, sumR, sumI float64
 		cnt := 0
-		for _, cmap := range criteriaMaps {
+		for bIdx, cmap := range criteriaMaps {
+			if doExcludeSelf && bIdx < len(voterAliases) && voterAliases[bIdx] == a {
+				continue
+			}
 			if sc, ok := cmap[a]; ok {
 				sumL += sc.Logic
 				sumF += sc.Feasibility
@@ -458,17 +535,21 @@ func ComputeConsensusScoreboard(
 		}
 		weighted := math.Round((avgL*0.30+avgF*0.30+avgR*0.25+avgI*0.15)*100) / 100
 		composite := math.Round((bordaNorm*0.55+(weighted*10.0)*0.45)*10) / 10
+		if usedPartial && n == 2 {
+			composite = math.Round((weighted*10.0)*10) / 10
+		}
 
 		rows = append(rows, LeaderboardRow{
-			Alias:           a,
-			SeatID:          seat.SeatID,
-			DisplayName:     seat.DisplayName,
-			Model:           seat.EffectiveModel,
-			StanceName:      seat.StanceName,
-			BordaPoints:     borda[a],
-			BordaNormalized: bordaNorm,
-			AverageRank:     avgRank,
-			FirstPlaceVotes: firstVotes[a],
+			Alias:               a,
+			SeatID:              seat.SeatID,
+			DisplayName:         seat.DisplayName,
+			Model:               seat.EffectiveModel,
+			StanceName:          seat.StanceName,
+			BordaPoints:         borda[a],
+			BordaNormalized:     bordaNorm,
+			AverageRank:         avgRank,
+			FirstPlaceVotes:     firstVotes[a],
+			ExternalReviewCount: rc,
 			Criteria: CriteriaScores{
 				Logic: avgL, Feasibility: avgF, RiskControl: avgR, Insight: avgI, Weighted: weighted,
 			},
@@ -487,8 +568,12 @@ func ComputeConsensusScoreboard(
 	})
 
 	topShare := 0.0
-	if len(rows) > 0 && m > 0 {
-		topShare = float64(rows[0].FirstPlaceVotes) / float64(m)
+	if len(rows) > 0 {
+		denom := firstEligible[rows[0].Alias]
+		if denom <= 0 {
+			denom = maxInt(1, m)
+		}
+		topShare = float64(rows[0].FirstPlaceVotes) / float64(denom)
 	}
 	consensusIdx := int(math.Round((kendallsW*0.60 + topShare*0.40) * 100))
 
@@ -502,12 +587,18 @@ func ComputeConsensusScoreboard(
 		label = "良性分歧 (Productive Tension)"
 	}
 
+	blindMode := "full"
+	if usedPartial {
+		blindMode = "leave_one_out"
+	}
+
 	return Scoreboard{
 		Leaderboard:    rows,
 		KendallsW:      kendallsW,
 		ConsensusIndex: consensusIdx,
 		ConsensusLabel: label,
 		VoterCount:     m,
+		BlindMode:      blindMode,
 	}
 }
 

@@ -109,8 +109,11 @@ def generate_demo_peer_review(
     ordered = list(other_aliases)
     if h % 3 == 1 and len(ordered) >= 2:
         ordered[0], ordered[1] = ordered[1], ordered[0]
-    insert_pos = min(len(ordered), 1 if (h % 2 == 0) else 0)
-    ranking = ordered[:insert_pos] + [reviewer_alias] + ordered[insert_pos:]
+    if reviewer_alias in all_aliases:
+        insert_pos = min(len(ordered), 1 if (h % 2 == 0) else 0)
+        ranking = ordered[:insert_pos] + [reviewer_alias] + ordered[insert_pos:]
+    else:
+        ranking = ordered
 
     critique_pool = [
         ("抓住了核心目标和长期利弊，方向判断很清楚。", "对前期执行难度和现实门槛估计偏乐观，缺少保底退路。"),
@@ -189,7 +192,10 @@ def generate_demo_final_vote(
 ) -> str:
     """Generate Phase 4 post-debate Borda vote showing higher post-rebuttal convergence."""
     h = int(hashlib.sha256(f"vote:{seed_key}:{voter_seat['seat_id']}".encode()).hexdigest()[:8], 16)
-    ranking = list(preferred_order)
+    ranking = [a for a in preferred_order if a in all_aliases]
+    for a in all_aliases:
+        if a not in ranking:
+            ranking.append(a)
     if h % 4 == 3 and len(ranking) >= 3:
         ranking[1], ranking[2] = ranking[2], ranking[1]
 

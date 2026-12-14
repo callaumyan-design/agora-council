@@ -158,3 +158,119 @@ async def test_live_failure_never_injects_demo_fallback(tmp_path, monkeypatch):
     syn = next(e["synthesis"] for e in events if e["type"] == "synthesis_ready")
     assert "这是一个真实的回答" in syn["content"]
     assert "杠铃策略" not in syn["content"]
+
+
+@pytest.mark.asyncio
+async def test_v02_quality_upgrades_coordinator_preflight_loo_arbiter_and_straggler(tmp_path, monkeypatch):
+    import asyncio
+    from agora.providers import LLMCallResult
+    from agora.tools import ToolRegistry
+
+    storage = AgoraStorage(db_path=tmp_path / "test_v02.db")
+    storage.update_settings({"force_demo_mode": False, "custom_base_url": "http://127.0.0.1:9/v1"})
+    monkeypatch.setenv("AGORA_STRAGGLER_GRACE_MS", "80")
+
+    captured_calls = []
+
+    async def _fake_stream(**kwargs):
+        sys_p = kwargs.get("system_prompt", "")
+        usr_p = kwargs.get("user_prompt", "")
+        model = kwargs.get("model", "")
+        captured_calls.append({"model": model, "sys": sys_p, "usr": usr_p})
+        if "分工协调员" in sys_p:
+            return LLMCallResult(
+                content='{"seat_1":{"stance_id":"first_principles","role_title":"核心架构拆解","focus":"评估扩展边界"},"seat_2":{"stance_id":"devils_advocate","role_title":"隐性风险挑刺","focus":"排查迁移成本"},"seat_3":{"stance_id":"pragmatic_operator","role_title":"分阶段落地","focus":"制定渐进方案"}}',
+                provider="custom",
+                model=model,
+                tokens=80,
+            )
+        if "事实预检索规划员" in sys_p:
+            return LLMCallResult(
+                content='{"queries":["PostgreSQL scaling benchmark 2026","TiDB operational overhead"]}',
+                provider="custom",
+                model=model,
+                tokens=40,
+            )
+        if "匿名评审" in sys_p:
+            if model == "slow-model":
+                await asyncio.sleep(3.0)
+            return LLMCallResult(
+                content='```json\n{"evaluations":[{"alias":"Alpha","scores":{"logic":8.8,"feasibility":8.6,"risk_control":8.5,"insight":8.7},"merit":"稳妥","flaw":"偏保守"},{"alias":"Beta","scores":{"logic":9.1,"feasibility":8.9,"risk_control":8.8,"insight":9.0},"merit":"清晰","flaw":"缺回滚细节"},{"alias":"Gamma","scores":{"logic":7.5,"feasibility":7.6,"risk_control":7.4,"insight":7.5},"merit":"激进","flaw":"运维重"}],"ranking":["Beta","Alpha","Gamma"]}\n```',
+                provider="custom",
+                model=model,
+                tokens=90,
+            )
+        if "首席决策顾问" in sys_p:
+            return LLMCallResult(
+                content="### 一、直接结论\n先用 PostgreSQL 单库优化并预留分区边界。\n\n### 二、核心理由与权衡\n算清人力与迁移账。",
+                provider="custom",
+                model=model,
+                tokens=120,
+            )
+        return LLMCallResult(
+            content=f"{model} 独立观点：建议先评估单机 PostgreSQL 垂直扩展。",
+            provider="custom",
+            model=model,
+            tokens=100,
+        )
+
+    async def _fake_complete_with_tools(**kwargs):
+        res = await _fake_stream(**kwargs)
+        return res, []
+
+    async def _fake_tool_exec(self, name, args):
+        return {
+            "ok": True,
+            "output": f"联网搜索结果（关键词：{args.get('query', '')}）：1. **DB Benchmark**\n   URL: https://example.org/db\n   摘要: PostgreSQL handles 50k QPS cleanly.",
+            "latency_ms": 5,
+        }
+
+    monkeypatch.setattr("agora.engine.stream_llm_completion", _fake_stream)
+    monkeypatch.setattr("agora.engine.complete_llm_with_tools", _fake_complete_with_tools)
+    monkeypatch.setattr(ToolRegistry, "execute", _fake_tool_exec)
+
+    req = DeliberationRequest(
+        question="小团队后台数据库该选 PostgreSQL 还是直接上分布式数据库？",
+        mode=DeliberationMode.FAST_COUNCIL,
+        auto_assign_roles=True,
+        enable_tools=True,
+        seats=[
+            SeatConfig(seat_id="seat_rand_a", display_name="ModelA", provider="custom", model="fast-a", stance_id="auto"),
+            SeatConfig(seat_id="seat_rand_b", display_name="ModelB", provider="custom", model="fast-b", stance_id="auto"),
+            SeatConfig(seat_id="seat_rand_c", display_name="SlowC", provider="custom", model="slow-model", stance_id="auto"),
+        ],
+    )
+    events = [ev async for ev in run_deliberation_stream(req, storage)]
+    sid = events[0]["session_id"]
+    saved = storage.get_session(sid)
+
+    # 1. Coordinator mapped canonical seat_1..3 onto random seat_ids
+    assert saved["roles_meta"]["source"] == "coordinator"
+    assert saved["roles_meta"]["applied_count"] == 3
+    assert saved["seats"][0]["stance_name"] == "核心架构拆解"
+
+    # 2. Pre-flight shared facts ran and fed ALL seats
+    assert len(saved["preflight_facts"]) == 2
+    propose_calls = [c for c in captured_calls if "独立建议" in c["sys"]]
+    assert len(propose_calls) == 3
+    assert all("会前联网核实的共享参考资料" in c["usr"] and "example.org/db" in c["usr"] for c in propose_calls)
+
+    # 3. Leave-one-out blind critique hid each seat's own proposal
+    assert saved["initial_scoreboard"]["blind_mode"] == "leave_one_out"
+    crit_calls = [c for c in captured_calls if "匿名评审" in c["sys"]]
+    for seat in saved["seats"]:
+        my_crit = next(c for c in crit_calls if c["model"] == seat["model"])
+        assert f"## 方案 {seat['alias']}" not in my_crit["usr"]
+
+    # 4. Straggler grace auto-skipped SlowC in critique phase without stalling
+    assert any(e["type"] == "straggler_warning" for e in events)
+    assert any(e["type"] == "phase_stragglers_skipped" for e in events)
+    slow_rev = next(r for r in saved["peer_reviews"] if r["reviewer_seat_id"] == "seat_rand_c")
+    assert slow_rev["failed"] is True and slow_rev["skipped"] is True
+
+    # 5. Chief arbiter received real names, leaderboard, and alias-ban instruction
+    arb_call = next(c for c in captured_calls if "首席决策顾问" in c["sys"])
+    assert "严禁暴露盲评代号" in arb_call["sys"]
+    assert "留一法盲评（已剔除自评）共识榜单" in arb_call["usr"]
+    assert "评方案 Alpha" not in arb_call["usr"]
+
